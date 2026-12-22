@@ -64,6 +64,13 @@ export const emailAccessGate = (options: {
   /** A second hostname (a self-host's CUSTOM_DOMAIN) the same app protects. */
   extraDomain?: string;
   emails: string[];
+  /**
+   * Ids of existing reusable Access policies to keep attached after the allow
+   * policy. The application's policy list is replaced on every update, so a
+   * policy attached by hand is detached unless it is named here. Only
+   * referenced, never managed: its rules stay whatever the dashboard says.
+   */
+  extraPolicyIds?: string[];
   /** Turn on Access Managed OAuth so MCP clients can sign in. */
   managedOAuth?: boolean;
 }) =>
@@ -85,7 +92,7 @@ export const emailAccessGate = (options: {
             { type: "public", uri: options.extraDomain },
           ]
         : undefined,
-      policies: [allow.policyId],
+      policies: [allow.policyId, ...(options.extraPolicyIds ?? [])],
       // Lets CLI and desktop MCP clients register localhost callbacks.
       // Unset fields (HTTPS redirect URIs, token lifetimes) keep whatever is
       // set in the dashboard.

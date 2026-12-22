@@ -277,6 +277,10 @@ const resolveSelfHostAccess = (
       const allowedEmails = yield* requireAllowedEmails(
         "Set ACCESS_ALLOWED_EMAILS to the comma-separated emails allowed through Cloudflare Access — or set TEAM_DOMAIN and POLICY_AUD to manage the Access application yourself.",
       );
+      const extraPolicyIds = (yield* optionalVar("ACCESS_EXTRA_POLICY_IDS"))
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean);
       const application = yield* emailAccessGate({
         policyId: "SelfHostAllowUsers",
         applicationId: "SelfHostAccess",
@@ -285,6 +289,7 @@ const resolveSelfHostAccess = (
         domain: `${workerName(stage)}.${subdomain}`,
         extraDomain: customDomain || undefined,
         emails: allowedEmails,
+        extraPolicyIds,
         managedOAuth: true,
       });
       policyAud = application.aud;
