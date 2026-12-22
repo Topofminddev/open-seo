@@ -65,6 +65,13 @@ export const emailAccessGate = (options: {
   applicationName: string;
   domain: string;
   emails: string[];
+  /**
+   * Ids of existing reusable Access policies to keep attached after the allow
+   * policy. The application's policy list is replaced on every update, so a
+   * policy attached by hand is detached unless it is named here. Only
+   * referenced, never managed: its rules stay whatever the dashboard says.
+   */
+  extraPolicyIds?: string[];
 }) =>
   Effect.gen(function* () {
     const allow = yield* Cloudflare.Access.Policy(options.policyId, {
@@ -76,6 +83,6 @@ export const emailAccessGate = (options: {
       type: "self_hosted",
       name: options.applicationName,
       domain: options.domain,
-      policies: [allow.policyId],
+      policies: [allow.policyId, ...(options.extraPolicyIds ?? [])],
     });
   });

@@ -59,6 +59,24 @@ if (managedAccess && !env.ACCESS_ALLOWED_EMAILS) {
     "to manage the Access application yourself.",
   );
 }
+// Fork guard: the weekly cron and MCP clients sign in through a service-token
+// policy attached to the Access application by hand. A deploy replaces the
+// application's policy list, so never deploy without naming that policy.
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const extraPolicyIds = (env.ACCESS_EXTRA_POLICY_IDS ?? "")
+  .split(",")
+  .map((id) => id.trim())
+  .filter(Boolean);
+if (
+  managedAccess &&
+  (extraPolicyIds.length === 0 || !extraPolicyIds.every((id) => UUID.test(id)))
+) {
+  fail(
+    `${em("ACCESS_EXTRA_POLICY_IDS")} in ${envFile} must list the id (a UUID) of the headless`,
+    "service-token Access policy, comma-separated if there are several. Without it this",
+    "deploy would detach that policy and lock out the weekly cron and MCP clients.",
+  );
+}
 
 // An explicit API token bypasses login profiles entirely.
 if (!process.env.CLOUDFLARE_API_TOKEN) {
