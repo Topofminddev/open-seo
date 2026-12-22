@@ -1,191 +1,143 @@
-import { memo, useMemo } from "react";
+import type { ReactNode } from "react";
 import {
-  createColumnHelper,
-  type ColumnDef,
-  type RowSelectionState,
-} from "@tanstack/react-table";
-import {
-  AppDataTable,
-  makeSelectionColumn,
-  useAppTable,
-  useSelectionAnchor,
-} from "@/client/components/table/AppDataTable";
-import { ExternalUrlCell } from "@/client/components/table/url";
-import { DifficultyBadge } from "@/client/features/domain/components/DifficultyBadge";
-import { SortableHeader } from "@/client/features/domain/components/SortableHeader";
-import { useDomainRenderDebug } from "@/client/features/domain/domainDebug";
-import { formatNumber, formatRounded } from "@/client/features/domain/utils";
+  DataGrid,
+  Difficulty,
+  fmtInt,
+  type GridColumn,
+} from "@/client/components/optic";
+import { cpcHelp, formatUsd, type Money } from "@/client/lib/money";
 import type {
   DomainSortMode,
   KeywordRow,
   SortOrder,
 } from "@/client/features/domain/types";
+import { toSortMode } from "@/client/features/domain/utils";
+import { ResultUrl } from "./ResultUrl";
 
 type Props = {
+  /** Hostname, for resolving relative result URLs. */
   domain: string;
+  loading?: boolean;
   rows: KeywordRow[];
-  selectedKeywords: Set<string>;
-  visibleKeywords: string[];
+  /** The currency CPC shows in. */
+  money: Money;
   sortMode: DomainSortMode;
-  currentSortOrder: SortOrder;
-  onSortClick: (sort: DomainSortMode) => void;
-  onToggleKeyword: (keyword: string) => void;
+  sortOrder: SortOrder;
+  onSort: (sort: DomainSortMode) => void;
+  selection?: {
+    selected: Set<string>;
+    onChange: (next: Set<string>) => void;
+  };
+  rowActions?: (row: KeywordRow) => ReactNode;
 };
 
-const keywordColumnHelper = createColumnHelper<KeywordRow>();
-
-function DomainKeywordsTableComponent({
+/**
+ * The keywords a site ranks for: where it ranks, the visits that brings, and
+ * the page that ranks. Traffic leads, because it's what the page is about.
+ */
+export function DomainKeywordsTable({
   domain,
+  loading,
   rows,
-  selectedKeywords,
-  visibleKeywords,
+  money,
   sortMode,
-  currentSortOrder,
-  onSortClick,
-  onToggleKeyword,
+  sortOrder,
+  onSort,
+  selection,
+  rowActions,
 }: Props) {
-  const renderStarted = performance.now();
-  const selectAnchorRef = useSelectionAnchor();
-  const rowSelection = useMemo<RowSelectionState>(
-    () =>
-      Object.fromEntries(
-        [...selectedKeywords].map((keyword) => [keyword, true]),
-      ) as RowSelectionState,
-    [selectedKeywords],
-  );
-  const columns = useMemo<ColumnDef<KeywordRow>[]>(
-    () => [
-      makeSelectionColumn<KeywordRow>(selectAnchorRef),
-      keywordColumnHelper.accessor("keyword", {
-        header: () => "Keyword",
-        cell: ({ getValue }) => (
-          <span className="font-medium">{getValue()}</span>
-        ),
-      }),
-      keywordColumnHelper.accessor("position", {
-        header: () => (
-          <SortableHeader
-            label="Rank"
-            isActive={sortMode === "rank"}
-            order={currentSortOrder}
-            onClick={() => onSortClick("rank")}
-          />
-        ),
-        cell: ({ getValue }) => getValue() ?? "-",
-      }),
-      keywordColumnHelper.accessor("searchVolume", {
-        header: () => (
-          <SortableHeader
-            label="Volume"
-            isActive={sortMode === "volume"}
-            order={currentSortOrder}
-            onClick={() => onSortClick("volume")}
-          />
-        ),
-        cell: ({ getValue }) => formatNumber(getValue()),
-      }),
-      keywordColumnHelper.accessor("traffic", {
-        header: () => (
-          <SortableHeader
-            label="Traffic"
-            isActive={sortMode === "traffic"}
-            order={currentSortOrder}
-            onClick={() => onSortClick("traffic")}
-          />
-        ),
-        cell: ({ getValue }) => formatRounded(getValue()),
-      }),
-      keywordColumnHelper.accessor("cpc", {
-        header: () => (
-          <SortableHeader
-            label="CPC"
-            helpText="Cost per click in USD."
-            isActive={sortMode === "cpc"}
-            order={currentSortOrder}
-            onClick={() => onSortClick("cpc")}
-          />
-        ),
-        cell: ({ getValue }) => {
-          const value = getValue();
-          return value == null ? "-" : `$${value.toFixed(2)}`;
-        },
-      }),
-      keywordColumnHelper.display({
-        id: "url",
-        header: () => "URL",
-        cell: ({ row }) => (
-          <ExternalUrlCell
-            value={row.original.relativeUrl ?? row.original.url}
-            label={row.original.relativeUrl ?? row.original.url ?? ""}
-            baseDomain={domain}
-          />
-        ),
-        meta: {
-          cellClassName: "max-w-[260px] truncate",
-        },
-      }),
-      keywordColumnHelper.accessor("keywordDifficulty", {
-        header: () => (
-          <SortableHeader
-            label="Score"
-            helpText="Organic ranking difficulty (0-100): higher means harder to reach Google's top 10."
-            isActive={sortMode === "score"}
-            order={currentSortOrder}
-            onClick={() => onSortClick("score")}
-          />
-        ),
-        cell: ({ getValue }) => <DifficultyBadge value={getValue()} />,
-      }),
-    ],
-    [currentSortOrder, domain, onSortClick, selectAnchorRef, sortMode],
-  );
-  const table = useAppTable({
-    data: rows,
-    columns,
-    state: { rowSelection },
-    onRowSelectionChange: (updater) => {
-      const next =
-        typeof updater === "function" ? updater(rowSelection) : updater;
-      const selected = Object.entries(next)
-        .filter(([, value]) => value)
-        .map(([keyword]) => keyword);
-      for (const keyword of visibleKeywords) {
-        const shouldBeSelected = selected.includes(keyword);
-        if (selectedKeywords.has(keyword) !== shouldBeSelected) {
-          onToggleKeyword(keyword);
-        }
-      }
+  const columns: GridColumn<KeywordRow>[] = [
+    {
+      id: "keyword",
+      header: "Keyword",
+      width: "minmax(180px, 1.5fr)",
+      cell: (row) => (
+        <span className="o-kw" title={row.keyword}>
+          <span>{row.keyword}</span>
+        </span>
+      ),
     },
-    getRowId: (row) => row.keyword,
-    enableRowSelection: true,
-  });
-  useDomainRenderDebug("DomainKeywordsTable", {
-    rows: rows.length,
-    selectedCount: selectedKeywords.size,
-    durationMs: Math.round(performance.now() - renderStarted),
-    sortMode,
-    currentSortOrder,
-  });
+    {
+      id: "rank",
+      header: "Rank",
+      width: "72px",
+      align: "end",
+      sortable: true,
+      cell: (row) => nil(row.position, String(row.position)),
+    },
+    {
+      id: "traffic",
+      header: "Traffic",
+      width: "92px",
+      align: "end",
+      sortable: true,
+      help: "Estimated visits a month from this keyword",
+      cell: (row) => nil(row.traffic, fmtInt(Math.round(row.traffic ?? 0))),
+    },
+    {
+      id: "volume",
+      header: "Volume",
+      width: "96px",
+      align: "end",
+      sortable: true,
+      help: "Average monthly searches",
+      hideBelow: 640,
+      cell: (row) => nil(row.searchVolume, fmtInt(row.searchVolume)),
+    },
+    {
+      id: "score",
+      header: "Difficulty",
+      width: "112px",
+      align: "end",
+      sortable: true,
+      help: "Organic ranking difficulty, 0–100. Higher means harder to reach Google's top 10.",
+      hideBelow: 760,
+      cell: (row) => <Difficulty value={row.keywordDifficulty} />,
+    },
+    {
+      id: "cpc",
+      header: "CPC",
+      width: "84px",
+      align: "end",
+      sortable: true,
+      help: cpcHelp(money),
+      hideBelow: 900,
+      cell: (row) => nil(row.cpc, formatUsd(row.cpc, money)),
+    },
+    {
+      id: "url",
+      header: "Ranking page",
+      width: "minmax(140px, 1fr)",
+      hideBelow: 560,
+      cell: (row) => (
+        <ResultUrl
+          value={row.url || row.relativeUrl}
+          label={row.relativeUrl ?? row.url ?? ""}
+          domain={domain}
+        />
+      ),
+    },
+  ];
 
   return (
-    <div className="overflow-x-auto">
-      <div className="mb-2 text-xs text-base-content/60">
-        {selectedKeywords.size > 0
-          ? `${selectedKeywords.size} selected`
-          : "Select keywords to save"}
-      </div>
-      <AppDataTable
-        table={table}
-        className="table table-sm"
-        wrapperClassName=""
-        empty={
-          <div className="py-6 text-center text-base-content/60">
-            No keywords match this search.
-          </div>
-        }
-      />
-    </div>
+    <DataGrid
+      loading={loading ? 10 : false}
+      virtualize
+      label="Top keywords"
+      columns={columns}
+      rows={rows}
+      getRowId={(row) => row.keyword}
+      sort={{ field: sortMode, dir: sortOrder }}
+      onSort={(field) => {
+        const mode = toSortMode(field);
+        if (mode) onSort(mode);
+      }}
+      selection={selection}
+      rowActions={rowActions}
+    />
   );
 }
 
-export const DomainKeywordsTable = memo(DomainKeywordsTableComponent);
+function nil(value: number | null, text: string) {
+  return value == null ? <span className="o-nil">–</span> : text;
+}

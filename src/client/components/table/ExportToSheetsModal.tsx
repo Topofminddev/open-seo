@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { useLocation } from "@tanstack/react-router";
-import { Check, ExternalLink, X } from "lucide-react";
-import { Modal } from "@/client/components/Modal";
+import { CheckIcon, ArrowSquareOutIcon } from "@phosphor-icons/react";
+import { Btn, GlassDialog } from "@/client/components/optic";
 import {
   closeExportToSheetsModal,
   openGoogleSheetsTab,
@@ -22,50 +22,32 @@ export function ExportToSheetsModal() {
 
   const { rowCount } = state;
 
+  // oxlint-disable-next-line unicorn/consistent-function-scoping -- existing nested helper
   const handleOpenSheet = () => {
     openGoogleSheetsTab();
     closeExportToSheetsModal();
   };
 
   return (
-    <Modal
-      maxWidth="max-w-md"
+    <GlassDialog
+      closeButton
+      className="[--o-dialog-title-h:32px]"
       onClose={closeExportToSheetsModal}
-      labelledBy="export-to-sheets-title"
-    >
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <span className="inline-flex size-8 items-center justify-center rounded-full bg-success/15 text-success">
-            <Check className="size-4" />
+      title={
+        <span className="flex items-center gap-2">
+          <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-success/15 text-success">
+            <CheckIcon className="size-4" aria-hidden />
           </span>
-          <h3 id="export-to-sheets-title" className="text-base font-semibold">
-            Copied {rowCount} row{rowCount === 1 ? "" : "s"} to your clipboard
-          </h3>
-        </div>
-        <button
-          type="button"
-          className="btn btn-ghost btn-xs btn-square"
-          onClick={closeExportToSheetsModal}
-          aria-label="Close"
-        >
-          <X className="size-4" />
-        </button>
-      </div>
-
-      <p className="text-sm text-base-content/75">
-        Open a new Google Sheet and paste to fill it.
-      </p>
-
-      <div className="flex justify-end">
-        <button
-          type="button"
-          className="btn btn-primary btn-sm gap-1.5"
-          onClick={handleOpenSheet}
-        >
+          Copied {rowCount} row{rowCount === 1 ? "" : "s"} to your clipboard
+        </span>
+      }
+      description="Open a new Google Sheet and paste to fill it."
+      actions={
+        <Btn variant="primary" onClick={handleOpenSheet}>
           Open new Google Sheet
-          <ExternalLink className="size-3.5" />
-        </button>
-      </div>
-    </Modal>
+          <ArrowSquareOutIcon aria-hidden />
+        </Btn>
+      }
+    />
   );
 }

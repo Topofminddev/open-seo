@@ -1,322 +1,253 @@
-import { Check, Loader2, Plus, Search, X } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
-import { Modal } from "@/client/components/Modal";
-import { resolveTagColor, tagDotClass } from "@/shared/tag-colors";
-import type { SavedKeywordTag, SavedKeywordTagSummary } from "@/types/keywords";
-import { TagChip } from "./TagChip";
+import { useMemo, useState } from "react";
+import { PlusIcon, MagnifyingGlassIcon } from "@phosphor-icons/react";
+import {
+  Dialog,
+  DialogContent,
+  DialogTitle,
+} from "@/client/components/ui/dialog";
+import { Checkbox, fmtInt, Spinner } from "@/client/components/optic";
+import type { SavedKeywordRow, SavedKeywordTagSummary } from "@/types/keywords";
+import { TagDot } from "./TagChip";
 
-type Mode = "add" | "remove";
+type Coverage = "all" | "some" | "none";
+type Change = "add" | "remove";
 
+/**
+ * Clicking a tag steps it through the states it can reach: a tag on none of
+ * the keywords can be added, one on all of them removed, and one on some of
+ * them added to the rest or removed from all.
+ */
+function nextChange(coverage: Coverage, change: Change | undefined) {
+  if (coverage === "none") return change ? undefined : "add";
+  if (coverage === "all") return change ? undefined : "remove";
+  if (!change) return "add";
+  return change === "add" ? "remove" : undefined;
+}
+
+function plural(count: number, noun: string) {
+  return `${fmtInt(count)} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/**
+ * Tags for the selected keywords, Gmail-label style: each tag shows whether
+ * it is on all, some or none of them, and a click changes that.
+ */
 export function SavedKeywordsBulkTagsModal({
   availableTags,
-  selectedCount,
-  selectedRowTags,
+  selectedRows,
   isPending,
   onClose,
   onApply,
 }: {
   availableTags: SavedKeywordTagSummary[];
-  selectedCount: number;
-  /** Tags currently attached to the selected rows (deduped). Used to show
-   *  initial state and to compute which existing tags can be removed. */
-  selectedRowTags: SavedKeywordTag[];
+  selectedRows: SavedKeywordRow[];
   isPending: boolean;
   onClose: () => void;
   onApply: (input: { addTags?: string[]; removeTagIds?: string[] }) => void;
 }) {
-  const [mode, setMode] = useState<Mode>("add");
   const [query, setQuery] = useState("");
-  const [addNames, setAddNames] = useState<string[]>([]);
-  const [removeIds, setRemoveIds] = useState<string[]>([]);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const [changes, setChanges] = useState<Map<string, Change>>(new Map());
+  const [newNames, setNewNames] = useState<string[]>([]);
+  const selectedCount = selectedRows.length;
 
-  const normalizedAddSet = useMemo(
-    () => new Set(addNames.map((name) => name.toLocaleLowerCase())),
-    [addNames],
-  );
+  const coverage = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of selectedRows)
+      for (const tag of row.tags)
+        counts.set(tag.id, (counts.get(tag.id) ?? 0) + 1);
+    return (tagId: string): Coverage => {
+      const count = counts.get(tagId) ?? 0;
+      return count === 0 ? "none" : count === selectedCount ? "all" : "some";
+    };
+  }, [selectedRows, selectedCount]);
 
-  const availableByNormalized = useMemo(() => {
-    const map = new Map<string, SavedKeywordTagSummary>();
-    for (const tag of availableTags) {
-      map.set(tag.normalizedName, tag);
-    }
-    return map;
-  }, [availableTags]);
+  const trimmed = query.trim();
+  const needle = trimmed.toLocaleLowerCase();
+  const visible = needle
+    ? availableTags.filter((tag) => tag.normalizedName.includes(needle))
+    : availableTags;
+  const canCreate =
+    needle.length > 0 &&
+    !availableTags.some((tag) => tag.normalizedName === needle) &&
+    !newNames.some((name) => name.toLocaleLowerCase() === needle);
 
-  const filteredAvailable = useMemo(() => {
-    const q = query.trim().toLocaleLowerCase();
-    if (!q) return availableTags;
-    return availableTags.filter((tag) => tag.normalizedName.includes(q));
-  }, [availableTags, query]);
-
-  const trimmedQuery = query.trim();
-  const queryNormalized = trimmedQuery.toLocaleLowerCase();
-  const showCreate =
-    mode === "add" &&
-    trimmedQuery.length > 0 &&
-    !availableByNormalized.has(queryNormalized) &&
-    !normalizedAddSet.has(queryNormalized);
-
-  const canApply = !isPending && (addNames.length > 0 || removeIds.length > 0);
-
-  const handleToggleAdd = (tag: SavedKeywordTagSummary) => {
-    setAddNames((current) =>
-      normalizedAddSet.has(tag.normalizedName)
-        ? current.filter(
-            (name) => name.toLocaleLowerCase() !== tag.normalizedName,
-          )
-        : [...current, tag.name],
-    );
-    setRemoveIds((current) => current.filter((id) => id !== tag.id));
-  };
-
-  const handleCreate = () => {
-    if (!trimmedQuery) return;
-    setAddNames((current) =>
-      current.some((name) => name.toLocaleLowerCase() === queryNormalized)
-        ? current
-        : [...current, trimmedQuery],
-    );
+  const toggle = (tagId: string) =>
+    setChanges((current) => {
+      const next = new Map(current);
+      const change = nextChange(coverage(tagId), current.get(tagId));
+      if (change) next.set(tagId, change);
+      else next.delete(tagId);
+      return next;
+    });
+  const create = () => {
+    if (!canCreate) return;
+    setNewNames((current) => [...current, trimmed]);
     setQuery("");
-    inputRef.current?.focus();
   };
 
-  const handleToggleRemove = (tag: SavedKeywordTag) => {
-    setRemoveIds((current) =>
-      current.includes(tag.id)
-        ? current.filter((id) => id !== tag.id)
-        : [...current, tag.id],
-    );
-    setAddNames((current) =>
-      current.filter((name) => name.toLocaleLowerCase() !== tag.normalizedName),
-    );
+  const adds = [...changes.values()].filter((c) => c === "add").length;
+  const removes = changes.size - adds;
+  const addCount = adds + newNames.length;
+  const summary =
+    addCount > 0 && removes > 0
+      ? `Adds ${plural(addCount, "tag")}, removes ${fmtInt(removes)}`
+      : addCount > 0
+        ? `Adds ${plural(addCount, "tag")}`
+        : removes > 0
+          ? `Removes ${plural(removes, "tag")}`
+          : "No changes yet";
+
+  const apply = () => {
+    const addTags = [
+      ...availableTags
+        .filter((tag) => changes.get(tag.id) === "add")
+        .map((tag) => tag.name),
+      ...newNames,
+    ];
+    const removeTagIds = [...changes]
+      .filter(([, change]) => change === "remove")
+      .map(([tagId]) => tagId);
+    onApply({
+      addTags: addTags.length > 0 ? addTags : undefined,
+      removeTagIds: removeTagIds.length > 0 ? removeTagIds : undefined,
+    });
   };
 
   return (
-    <Modal maxWidth="max-w-lg" onClose={onClose} labelledBy="bulk-tags-title">
-      <div className="space-y-4">
-        <div>
-          <h3 id="bulk-tags-title" className="text-lg font-semibold">
-            Update tags
-          </h3>
-          <p className="text-sm text-base-content/65">
-            Apply or remove tags across {selectedCount} selected keyword
-            {selectedCount !== 1 ? "s" : ""}.
-          </p>
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent
+        className="o-area-saved-keywords o-sk-dialog o-sk-dialog-top gap-0 p-0 sm:max-w-md"
+        showCloseButton={false}
+      >
+        <div className="o-sk-dialog-head">
+          <DialogTitle className="o-sk-dialog-title">
+            Tag {plural(selectedCount, "keyword")}
+          </DialogTitle>
         </div>
-
-        <div className="inline-flex rounded-md border border-base-300 bg-base-200/40 p-0.5 text-sm">
-          <SegmentButton
-            active={mode === "add"}
-            onClick={() => setMode("add")}
-            label="Add tags"
-            count={addNames.length}
-          />
-          <SegmentButton
-            active={mode === "remove"}
-            onClick={() => setMode("remove")}
-            label="Remove tags"
-            count={removeIds.length}
-            disabled={selectedRowTags.length === 0}
-          />
+        <div className="o-sk-dialog-search">
+          <span className="o-field">
+            <MagnifyingGlassIcon aria-hidden />
+            <input
+              autoFocus
+              value={query}
+              placeholder="Find or create a tag"
+              aria-label="Find or create a tag"
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter") return;
+                event.preventDefault();
+                if (canCreate) create();
+                else if (visible.length === 1) toggle(visible[0].id);
+              }}
+            />
+          </span>
         </div>
-
-        {mode === "add" ? (
-          <div className="space-y-2">
-            {addNames.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-base-300 bg-base-200/40 px-2 py-2">
-                {addNames.map((name) => {
-                  const existing = availableByNormalized.get(
-                    name.toLocaleLowerCase(),
-                  );
-                  const tag = existing ?? {
-                    id: `new:${name}`,
-                    name,
-                    normalizedName: name.toLocaleLowerCase(),
-                    color: null,
-                  };
-                  return (
-                    <TagChip
-                      key={name}
-                      tag={tag}
-                      size="sm"
-                      onClick={() =>
-                        setAddNames((current) =>
-                          current.filter(
-                            (existingName) => existingName !== name,
-                          ),
-                        )
-                      }
-                      trailing={<X className="size-3 opacity-70" />}
-                      title="Remove from selection"
-                    />
-                  );
-                })}
-              </div>
-            ) : null}
-
-            <label className="flex items-center gap-2 rounded-md border border-base-300 bg-base-100 px-2 py-2">
-              <Search className="size-3.5 opacity-50" />
-              <input
-                ref={inputRef}
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && showCreate) {
-                    event.preventDefault();
-                    handleCreate();
+        <ul className="o-sk-list o-sk-pick-list" aria-label="Tags">
+          {canCreate ? (
+            <li>
+              <button
+                type="button"
+                className="o-sk-list-row o-sk-create"
+                onClick={create}
+              >
+                <PlusIcon aria-hidden />
+                <span className="o-sk-list-name">
+                  Create <b>“{trimmed}”</b>
+                </span>
+                <span className="o-kbd">Enter</span>
+              </button>
+            </li>
+          ) : null}
+          {newNames.map((name) => (
+            <li key={`new:${name}`}>
+              <div
+                className="o-sk-list-row"
+                onClick={() =>
+                  setNewNames((current) => current.filter((n) => n !== name))
+                }
+              >
+                <Checkbox
+                  label={name}
+                  checked
+                  onChange={() =>
+                    setNewNames((current) => current.filter((n) => n !== name))
                   }
-                }}
-                placeholder="Search or create…"
-                className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-base-content/40"
-              />
-            </label>
-
-            <div className="max-h-56 overflow-y-auto rounded-md border border-base-300">
-              {showCreate ? (
-                <button
-                  type="button"
-                  onClick={handleCreate}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-base-200"
+                />
+                <i className="o-sk-dot" data-tag="new" aria-hidden />
+                <span className="o-sk-list-name">{name}</span>
+                <span className="o-sk-list-n o-sk-adds">New</span>
+              </div>
+            </li>
+          ))}
+          {visible.map((tag) => {
+            const change = changes.get(tag.id);
+            const cover = coverage(tag.id);
+            const checked =
+              change === "add" || (change === undefined && cover === "all");
+            const mixed = change === undefined && cover === "some";
+            return (
+              <li key={tag.id}>
+                <div
+                  className="o-sk-list-row"
+                  title={
+                    cover === "some"
+                      ? `On some of the selected keywords`
+                      : undefined
+                  }
+                  onClick={() => toggle(tag.id)}
                 >
-                  <Plus className="size-3.5 text-primary" />
-                  <span className="text-base-content/70">Create</span>
-                  <span className="font-medium">
-                    &ldquo;{trimmedQuery}&rdquo;
-                  </span>
-                </button>
-              ) : null}
-
-              {filteredAvailable.length === 0 && !showCreate ? (
-                <div className="px-3 py-6 text-center text-xs text-base-content/55">
-                  {availableTags.length === 0
-                    ? "No tags yet. Type a name above to create one."
-                    : "No tags match that search."}
+                  <Checkbox
+                    label={tag.name}
+                    checked={checked}
+                    indeterminate={mixed}
+                    onChange={() => toggle(tag.id)}
+                  />
+                  <TagDot tag={tag} />
+                  <span className="o-sk-list-name">{tag.name}</span>
+                  {change === "add" ? (
+                    <span className="o-sk-list-n o-sk-adds">Add</span>
+                  ) : change === "remove" ? (
+                    <span className="o-sk-list-n o-sk-removes">Remove</span>
+                  ) : (
+                    <span className="o-sk-list-n">
+                      {fmtInt(tag.keywordCount)}
+                    </span>
+                  )}
                 </div>
-              ) : null}
-
-              {filteredAvailable.map((tag) => {
-                const checked = normalizedAddSet.has(tag.normalizedName);
-                const color = resolveTagColor(tag);
-                return (
-                  <button
-                    key={tag.id}
-                    type="button"
-                    onClick={() => handleToggleAdd(tag)}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-base-200"
-                  >
-                    <span
-                      className={`flex size-4 shrink-0 items-center justify-center rounded border ${
-                        checked
-                          ? "border-primary bg-primary text-primary-content"
-                          : "border-base-300"
-                      }`}
-                    >
-                      {checked ? <Check className="size-3" /> : null}
-                    </span>
-                    <span
-                      className={`size-2 shrink-0 rounded-full ${tagDotClass(color)}`}
-                    />
-                    <span className="flex-1 truncate text-sm">{tag.name}</span>
-                    <span className="text-[11px] tabular-nums text-base-content/45">
-                      {tag.keywordCount}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {selectedRowTags.length === 0 ? (
-              <div className="rounded-md border border-base-300 bg-base-200/40 px-3 py-6 text-center text-xs text-base-content/55">
-                The selected keywords don&apos;t have any tags to remove.
-              </div>
-            ) : (
-              <div className="flex flex-wrap gap-1.5 rounded-md border border-base-300 p-3">
-                {selectedRowTags.map((tag) => {
-                  const checked = removeIds.includes(tag.id);
-                  return (
-                    <TagChip
-                      key={tag.id}
-                      tag={tag}
-                      size="sm"
-                      onClick={() => handleToggleRemove(tag)}
-                      selected={checked}
-                      trailing={checked ? <Check className="size-3" /> : null}
-                      title={checked ? "Will be removed" : "Click to remove"}
-                    />
-                  );
-                })}
-              </div>
-            )}
-            {removeIds.length > 0 ? (
-              <p className="text-xs text-base-content/55">
-                {removeIds.length} tag{removeIds.length !== 1 ? "s" : ""} will
-                be detached from the selected keywords.
-              </p>
-            ) : null}
-          </div>
-        )}
-
-        <div className="flex items-center justify-end gap-2 pt-2">
-          <button
-            type="button"
-            className="rounded-md px-3 py-1.5 text-sm text-base-content/70 hover:bg-base-200"
-            onClick={onClose}
-          >
+              </li>
+            );
+          })}
+          {visible.length === 0 && !canCreate && newNames.length === 0 ? (
+            <li className="o-sk-list-empty">
+              {availableTags.length === 0
+                ? "No tags yet. Type a name to create one."
+                : "No tags match. Clear the search to see them all."}
+            </li>
+          ) : null}
+        </ul>
+        <div className="o-sk-dialog-foot o-sk-foot-split">
+          <span className="o-sk-summary" aria-live="polite">
+            {summary}
+          </span>
+          <button type="button" className="o-btn o-btn-quiet" onClick={onClose}>
             Cancel
           </button>
           <button
             type="button"
-            className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-content disabled:opacity-50"
-            disabled={!canApply}
-            onClick={() =>
-              onApply({
-                addTags: addNames.length > 0 ? addNames : undefined,
-                removeTagIds: removeIds.length > 0 ? removeIds : undefined,
-              })
-            }
+            className="o-btn o-btn-primary"
+            disabled={isPending || (addCount === 0 && removes === 0)}
+            onClick={apply}
           >
-            {isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            {isPending ? <Spinner size="xs" /> : null}
             Apply
           </button>
         </div>
-      </div>
-    </Modal>
-  );
-}
-
-function SegmentButton({
-  active,
-  onClick,
-  label,
-  count,
-  disabled,
-}: {
-  active: boolean;
-  onClick: () => void;
-  label: string;
-  count: number;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      className={`inline-flex items-center gap-1.5 rounded px-3 py-1 text-sm transition ${
-        active
-          ? "bg-base-100 font-medium shadow-sm"
-          : "text-base-content/65 hover:text-base-content"
-      } disabled:opacity-40`}
-    >
-      {label}
-      {count > 0 ? (
-        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold text-primary-content">
-          {count}
-        </span>
-      ) : null}
-    </button>
+      </DialogContent>
+    </Dialog>
   );
 }

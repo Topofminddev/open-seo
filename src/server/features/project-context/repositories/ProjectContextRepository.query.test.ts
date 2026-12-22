@@ -39,13 +39,13 @@ beforeAll(async () => {
 
   // The tables come from the real migration, so the unique indexes the
   // upserts' ON CONFLICT clauses resolve against can't drift from production
-  // DDL. The sam_project_memory DROP is skipped (nothing created it here);
+  // DDL. The old memory table DROP is skipped (nothing created it here);
   // a stub projects table satisfies the FKs.
   await client.executeMultiple(
     [
       `CREATE TABLE projects (id text PRIMARY KEY);`,
       `INSERT INTO projects (id) VALUES ('proj_1');`,
-      ...readFileSync("drizzle/0042_project_memory.sql", "utf8")
+      ...readFileSync("drizzle/sqlite/0042_project_memory.sql", "utf8")
         .split("--> statement-breakpoint")
         .filter((statement) => !statement.includes("DROP TABLE")),
     ].join("\n"),

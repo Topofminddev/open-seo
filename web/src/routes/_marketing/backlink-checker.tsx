@@ -1,16 +1,22 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { BacklinkCheckerTool } from "@/components/backlink-checker-tool";
+import { ToolFrame } from "@/lib/free-tools/tool-frame";
+import { freeTools } from "@/lib/free-tools/tool-pages";
 import { buildPageSeo } from "@/lib/seo";
 
+const TOOL = freeTools["backlink-checker"];
+
 export const Route = createFileRoute("/_marketing/backlink-checker")({
+  // `?target=example.com` prefills the input. Plain links still work.
+  validateSearch: (search: Record<string, unknown>): { target?: string } =>
+    typeof search.target === "string" ? { target: search.target } : {},
   head: () =>
     buildPageSeo({
-      title: "Free Backlink Checker: Check Backlinks to Any Website",
+      title: "Free Backlink Checker: Find Any Site's Backlinks",
       description:
-        "Check backlinks for any domain: referring domains, top backlinks, anchor text, and follow status. Instant results, no signup required.",
-      path: "/backlink-checker",
+        "Free SEO backlink checker tool. Find the backlinks of any site or competitor: referring domains, anchor text and follow status. No signup, no email.",
+      path: TOOL.path,
       titleSuffix: "OpenSEO",
-      imageAlt: "OpenSEO free backlink checker",
     }),
   component: BacklinkCheckerPage,
 });
@@ -29,123 +35,122 @@ const FAQS = [
   {
     question: "Can I check a competitor's backlinks?",
     answer:
-      "Yes. Enter any domain — yours, a competitor's, or a site you're evaluating for outreach. Backlink data is public-web data, so no site ownership or verification is needed.",
+      "Yes. Enter your domain, a competitor's, or a site you're evaluating for outreach. Backlink data is public-web data, so no site ownership or verification is needed.",
   },
   {
     question: "What is domain rank?",
     answer:
       "Domain rank is a 0-100 score of a domain's link-profile strength, similar to domain authority metrics in other tools. Higher means the domain has more and stronger links pointing at it.",
   },
+  {
+    question: "Can I track new and lost backlinks?",
+    answer:
+      "Not with the free checker, which shows the profile as it is today. The Backlinks feature in OpenSEO charts a domain's backlinks and referring domains for the last 12 months, with new and lost links for each month.",
+  },
+  {
+    question: "How is this different from the links report in Search Console?",
+    answer:
+      "Search Console's Links report only covers sites you have verified. It shows a sample of your links, with each table limited to 1,000 rows, and no rank or spam score. This checker works on any domain, so you can look at a competitor, and it adds domain rank and follow status to each link.",
+  },
+];
+
+const HIGHLIGHTS = [
+  {
+    title: "Link profile summary",
+    description:
+      "Domain rank, total backlinks, referring domains, and broken backlinks for the domain you check.",
+  },
+  {
+    title: "Top backlinks",
+    description:
+      "The strongest links pointing at the domain, one per referring domain, with anchor text and follow status.",
+  },
+  {
+    title: "Competitor visibility",
+    description:
+      "Works on any domain, so you can see who links to competitors and where their authority comes from.",
+  },
+];
+
+const SECTIONS = [
+  {
+    heading: "How to find the backlinks of a website",
+    body: (
+      <>
+        <ol>
+          <li>
+            Type the site&rsquo;s domain into the box above, such as
+            example.com. It can be your site, a competitor&rsquo;s, or one you
+            are thinking of asking for a link.
+          </li>
+          <li>
+            Read the four numbers first. Referring domains is how many separate
+            websites link to the site. Backlinks counts every link, so one
+            website that links from 500 pages adds 500 to it.
+          </li>
+          <li>
+            Go down the table. Each row is the strongest link from one referring
+            domain, with the page it sits on, its anchor text, and whether it is
+            followed.
+          </li>
+        </ol>
+        <p>
+          The free check stops at the top 15 links. OpenSEO lists the rest, with
+          filters and export.
+        </p>
+      </>
+    ),
+  },
+  {
+    heading: "How to check the quality of a backlink",
+    body: (
+      <>
+        <p>A long list of links says little. Check four things on each one:</p>
+        <ul>
+          <li>
+            <strong>Domain rank.</strong> The 0-100 strength of the site the
+            link comes from. A link from a site at 60 usually counts for more
+            than one from a site at 5.
+          </li>
+          <li>
+            <strong>Relevance.</strong> Open the linking page. If it covers the
+            same subject as the page it links to, a reader has a reason to
+            click, and that is the kind of link worth having.
+          </li>
+          <li>
+            <strong>Follow status.</strong> A followed link can pass ranking
+            credit. A nofollow link asks search engines not to count it.
+          </li>
+          <li>
+            <strong>Spam score.</strong> How much the linking site looks like a
+            link seller or a scraper. Run the domain through the{" "}
+            <a href="/spam-score-checker">free spam score checker</a> to see its
+            score and the worst links pointing at it.
+          </li>
+        </ul>
+      </>
+    ),
+  },
 ];
 
 function BacklinkCheckerPage() {
+  const { target } = Route.useSearch();
+
   return (
-    <article className="mx-auto max-w-5xl">
-      <header className="max-w-3xl">
-        <p className="text-sm font-medium text-[var(--color-brand-accent)]">
-          Free tool
-        </p>
-        <h1 className="mt-3 text-4xl font-semibold leading-tight tracking-tight text-neutral-950 md:text-6xl">
-          Free Backlink Checker
-        </h1>
-        <p className="mt-5 text-lg leading-8 text-[var(--color-brand-muted)]">
-          Check the backlinks of any website. Enter a domain and get its domain
-          rank, referring domains, and top backlinks with anchor text and follow
-          status.
-        </p>
-      </header>
-
-      <div className="mt-8">
-        <BacklinkCheckerTool />
-      </div>
-
-      <section className="mt-12">
-        <h2 className="text-2xl font-semibold tracking-tight text-neutral-950">
-          What you get
-        </h2>
-        <ol className="mt-5 grid gap-4 md:grid-cols-3">
-          {[
-            {
-              title: "Link profile summary",
-              description:
-                "Domain rank, total backlinks, referring domains, and broken backlinks for the domain you check.",
-            },
-            {
-              title: "Top backlinks",
-              description:
-                "The strongest links pointing at the domain, one per referring domain, with anchor text and follow status.",
-            },
-            {
-              title: "Competitor visibility",
-              description:
-                "Works on any domain, so you can see who links to competitors and where their authority comes from.",
-            },
-          ].map((item, index) => (
-            <li
-              key={item.title}
-              className="rounded-lg border border-[var(--color-border-subtle)] bg-white p-5"
-            >
-              <span className="font-mono text-sm tabular-nums text-[var(--color-brand-accent)]">
-                {String(index + 1).padStart(2, "0")}
-              </span>
-              <h3 className="mt-4 text-base font-semibold text-neutral-950">
-                {item.title}
-              </h3>
-              <p className="mt-2 text-sm leading-6 text-[var(--color-brand-muted)]">
-                {item.description}
-              </p>
-            </li>
-          ))}
-        </ol>
-      </section>
-
-      <section className="mt-12">
-        <h2 className="text-2xl font-semibold tracking-tight text-neutral-950">
-          FAQ
-        </h2>
-        <div className="mt-5 divide-y divide-[var(--color-border-subtle)] rounded-lg border border-[var(--color-border-subtle)] bg-white">
-          {FAQS.map((faq) => (
-            <div key={faq.question} className="p-5">
-              <h3 className="text-sm font-semibold text-neutral-900">
-                {faq.question}
-              </h3>
-              <p className="mt-1.5 text-sm leading-6 text-[var(--color-brand-muted)]">
-                {faq.answer}
-              </p>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      <section className="mt-12 rounded-xl border border-[var(--color-border-subtle)] bg-white p-6 md:p-8">
-        <h2 className="text-2xl font-semibold tracking-tight text-neutral-950">
-          Go deeper than a spot check
-        </h2>
-        <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--color-brand-muted)]">
-          OpenSEO puts full backlink analysis next to keyword research, rank
-          tracking, and site audits — open source, starting free.
-        </p>
-        <div className="mt-4 flex flex-wrap items-center gap-4">
-          <a
-            href="https://app.openseo.so/sign-up"
-            className="inline-flex h-10 items-center justify-center rounded-lg bg-neutral-950 px-4 text-sm font-medium text-white transition-colors hover:bg-neutral-800"
-          >
-            Try OpenSEO
-            <span aria-hidden="true" className="ml-2">
-              &rarr;
-            </span>
-          </a>
-          <a
-            href="/features/backlink-checker"
-            className="text-sm font-medium text-neutral-950 underline decoration-[var(--color-brand-accent)] underline-offset-4"
-          >
-            Learn about the Backlinks feature
-            <span aria-hidden="true" className="ml-1">
-              &rarr;
-            </span>
-          </a>
-        </div>
-      </section>
-    </article>
+    <ToolFrame
+      tool={TOOL}
+      heading="Free Backlink Checker"
+      subhead="Find the backlinks of any site, yours or a competitor's. Enter a domain into this free SEO tool to see its domain rank, referring domains, and top backlinks with anchor text and follow status."
+      highlights={HIGHLIGHTS}
+      sections={SECTIONS}
+      faqs={FAQS}
+      cta={{
+        heading: "Explore more backlinks",
+        body: "Browse referring domains, review anchor text, and filter backlinks in OpenSEO. Start with free trial credits.",
+        featureLabel: "Learn about the Backlinks feature",
+      }}
+    >
+      <BacklinkCheckerTool initialTarget={target} />
+    </ToolFrame>
   );
 }

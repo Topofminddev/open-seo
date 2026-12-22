@@ -4,16 +4,20 @@
  * audit_pages, audit_issues, and stored Lighthouse results. Link edges live
  * in the per-audit scratchpad Durable Object, not here.
  */
-import { and, count, desc, eq } from "drizzle-orm";
+import { AppError } from "@/server/lib/errors";
+import { AuditStatus } from "@/shared/audit-status";
+import { AuditTrigger } from "@/shared/audit-schedule";
+import { and, count, desc, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   audits,
-  auditIssues,
   auditLighthouseResults,
   auditPages,
+  projects,
 } from "@/db/schema";
 import { executeInBatches } from "@/db/runBatch";
-import { AUDIT_ISSUE_TYPES } from "@/shared/audit-issues";
+import { AuditScheduleQueries } from "./auditScheduleQueries";
+import { insertIssues } from "./auditIssueWrites";
 import { deterministicAuditRowId } from "@/server/lib/audit/ids";
 import type { DetectedIssue } from "@/server/lib/audit/issues/page-reporters";
 import type {
@@ -21,10 +25,13 @@ import type {
   CrawledPageResult,
   LighthouseResult,
 } from "@/server/lib/audit/types";
+import type { PageFetchClass } from "@/shared/audit-fetch-class";
 
 async function createAudit(data: {
   id: string;
   projectId: string;
+  trigger: AuditTrigger;
+  scheduledFor: string | null;
   startedByUserId: string;
   startUrl: string;
   workflowInstanceId: string;
@@ -32,18 +39,41 @@ async function createAudit(data: {
   pagesTotal: number;
   lighthouseTotal: number;
 }) {
-  await db.insert(audits).values({
-    id: data.id,
-    projectId: data.projectId,
-    startedByUserId: data.startedByUserId,
-    startUrl: data.startUrl,
-    workflowInstanceId: data.workflowInstanceId,
+  const insert = db.insert(audits).values({
+    ...data,
     config: JSON.stringify(data.config),
-    status: "running",
-    pagesTotal: data.pagesTotal,
-    lighthouseTotal: data.lighthouseTotal,
-    currentPhase: "discovery",
   });
+  if (data.trigger === AuditTrigger.Manual) {
+    await insert;
+    return;
+  }
+  const [created] = await insert
+    .onConflictDoNothing()
+    .returning({ id: audits.id });
+  if (created) return;
+  const [existing] = await db
+    .select({ id: audits.id })
+    .from(audits)
+    .where(
+      and(
+        eq(audits.projectId, data.projectId),
+        sql`${audits.scheduledFor} = ${data.scheduledFor}`,
+      ),
+    );
+  if (existing) return existing;
+  throw new AppError("AUDIT_ALREADY_RUNNING");
+}
+
+/** Records where the crawl really starts, once the workflow has probed the site. */
+async function updateAuditStart(
+  auditId: string,
+  startUrl: string,
+  config: AuditConfig,
+) {
+  await db
+    .update(audits)
+    .set({ startUrl, config: JSON.stringify(config) })
+    .where(eq(audits.id, auditId));
 }
 
 async function updateAuditProgress(
@@ -73,22 +103,25 @@ async function completeAudit(
   auditId: string,
   workflowInstanceId: string,
   data: {
+    status: AuditStatus.Completed | AuditStatus.Refused;
     pagesCrawled: number;
     pagesTotal: number;
   },
 ) {
+  // Like failAudit, only a running audit can finish: a reconciler that already
+  // failed it keeps its error instead of showing "completed" beside it.
   await db
     .update(audits)
     .set({
-      status: "completed",
       completedAt: new Date().toISOString(),
-      currentPhase: "completed",
+      currentPhase: data.status,
       ...data,
     })
     .where(
       and(
         eq(audits.id, auditId),
         eq(audits.workflowInstanceId, workflowInstanceId),
+        eq(audits.status, AuditStatus.Running),
       ),
     );
 }
@@ -108,7 +141,7 @@ async function failAudit(
   await db
     .update(audits)
     .set({
-      status: "failed",
+      status: AuditStatus.Failed,
       completedAt: new Date().toISOString(),
       currentPhase: "failed",
       ...(errorInfo && {
@@ -121,7 +154,7 @@ async function failAudit(
       and(
         eq(audits.id, auditId),
         eq(audits.workflowInstanceId, workflowInstanceId),
-        eq(audits.status, "running"),
+        eq(audits.status, AuditStatus.Running),
       ),
     );
 }
@@ -174,16 +207,13 @@ async function insertCrawledBatch(
       h4Count: page.h4Count,
       h5Count: page.h5Count,
       h6Count: page.h6Count,
-      headingOrderJson: JSON.stringify(page.headingOrder),
       wordCount: page.wordCount,
       contentHash: page.contentHash,
       imagesTotal: page.imagesTotal,
       imagesMissingAlt: page.imagesMissingAlt,
-      imagesJson: JSON.stringify(page.images),
       internalLinkCount: page.links.filter((l) => l.isInternal).length,
       externalLinkCount: page.links.filter((l) => !l.isInternal).length,
       hasStructuredData: page.hasStructuredData,
-      hreflangTagsJson: JSON.stringify(page.hreflangTags),
       isIndexable: page.isIndexable,
       fetchClass: page.fetchClass,
       crawlDepth: page.crawlDepth,
@@ -197,28 +227,6 @@ async function insertCrawledBatch(
   });
 
   await insertIssues(auditId, issues);
-}
-
-async function insertIssues(auditId: string, issues: DetectedIssue[]) {
-  const issueRows = await Promise.all(
-    issues.map(async (issue) => ({
-      id: await deterministicAuditRowId(
-        auditId,
-        issue.pageUrl,
-        issue.issueType,
-        issue.dedupeKey ?? "",
-      ),
-      auditId,
-      pageId: issue.pageId,
-      pageUrl: issue.pageUrl,
-      issueType: issue.issueType,
-      severity: AUDIT_ISSUE_TYPES[issue.issueType].severity,
-      detailsJson: issue.details ? JSON.stringify(issue.details) : null,
-    })),
-  );
-  await executeInBatches(issueRows, (tx, row) =>
-    tx.insert(auditIssues).values(row).onConflictDoNothing(),
-  );
 }
 
 async function insertLighthouseResults(
@@ -272,21 +280,6 @@ async function getLatestAuditForProject(projectId: string) {
   });
 }
 
-async function getIssuesForAudit(
-  auditId: string,
-  filters: { severity?: "critical" | "warning" | "info"; issueType?: string },
-) {
-  return db.query.auditIssues.findMany({
-    where: and(
-      eq(auditIssues.auditId, auditId),
-      filters.severity ? eq(auditIssues.severity, filters.severity) : undefined,
-      filters.issueType
-        ? eq(auditIssues.issueType, filters.issueType)
-        : undefined,
-    ),
-  });
-}
-
 async function getPagesForAudit(auditId: string) {
   return db
     .select({
@@ -308,17 +301,18 @@ async function getPagesForAudit(auditId: string) {
     .where(eq(auditPages.auditId, auditId));
 }
 
-async function countBlockedPages(auditId: string): Promise<number> {
+/** How many of an audit's pages ended in each fetch outcome. */
+async function countPagesByFetchClass(
+  auditId: string,
+): Promise<Record<PageFetchClass, number>> {
   const rows = await db
-    .select({ blocked: count() })
+    .select({ fetchClass: auditPages.fetchClass, pages: count() })
     .from(auditPages)
-    .where(
-      and(
-        eq(auditPages.auditId, auditId),
-        eq(auditPages.fetchClass, "blocked"),
-      ),
-    );
-  return rows[0]?.blocked ?? 0;
+    .where(eq(auditPages.auditId, auditId))
+    .groupBy(auditPages.fetchClass);
+  const counts = { ok: 0, blocked: 0, rate_limited: 0, error: 0 };
+  for (const row of rows) counts[row.fetchClass] = row.pages;
+  return counts;
 }
 
 async function hasPagesForAudit(auditId: string): Promise<boolean> {
@@ -340,44 +334,58 @@ async function getAuditsByProject(projectId: string) {
   return rows.map(({ audit }) => audit);
 }
 
-async function getAuditUsageForUser(userId: string) {
-  const rows = await db.query.audits.findMany({
-    where: eq(audits.startedByUserId, userId),
-    columns: {
-      status: true,
-      pagesTotal: true,
-      lighthouseTotal: true,
-    },
-  });
-
-  return {
-    capacityUnits: rows.reduce(
-      (total, row) => total + row.pagesTotal + row.lighthouseTotal,
-      0,
-    ),
-    runningCount: rows.filter((row) => row.status === "running").length,
-  };
+// Org-scoped: the free-plan quota belongs to the org (the Autumn customer),
+// so usage must aggregate across every member — counting per starting user
+// would multiply the free ceiling by the member count.
+async function getAuditUsageForOrganization(
+  organizationId: string,
+  projectId: string,
+) {
+  const running = eq(audits.status, AuditStatus.Running);
+  const scheduled = and(running, eq(audits.trigger, AuditTrigger.Scheduled));
+  const project = eq(audits.projectId, projectId);
+  const units = sql`${audits.pagesTotal} + ${audits.lighthouseTotal}`;
+  const [usage] = await db
+    .select({
+      capacityUnits: sql`coalesce(sum(${units}),0)`.mapWith(Number),
+      retainedUnits:
+        sql`coalesce(sum(case when ${running} then 0 else ${units} end),0)`.mapWith(
+          Number,
+        ),
+      runningCount: sql`count(case when ${running} then 1 end)`.mapWith(Number),
+      scheduledCount: sql`count(case when ${scheduled} then 1 end)`.mapWith(
+        Number,
+      ),
+      projectRunningCount:
+        sql`count(case when ${and(project, running)} then 1 end)`.mapWith(
+          Number,
+        ),
+      scheduledAuditId: sql<
+        string | null
+      >`max(case when ${and(project, scheduled)} then ${audits.id} end)`,
+    })
+    .from(audits)
+    .innerJoin(projects, eq(audits.projectId, projects.id))
+    .where(eq(projects.organizationId, organizationId));
+  return usage;
 }
 
-async function getAuditResultsForProject(auditId: string, projectId: string) {
-  const audit = await getAuditForProject(auditId, projectId);
-  if (!audit) {
-    return { audit: null, pages: [], lighthouse: [], issues: [] };
-  }
+async function countRunningAudits() {
+  const [row] = await db
+    .select({ active: count() })
+    .from(audits)
+    .where(eq(audits.status, AuditStatus.Running));
+  return row.active;
+}
 
-  const [pages, lighthouse, issues] = await Promise.all([
-    db.query.auditPages.findMany({
-      where: eq(auditPages.auditId, auditId),
-    }),
-    db.query.auditLighthouseResults.findMany({
-      where: eq(auditLighthouseResults.auditId, auditId),
-    }),
-    db.query.auditIssues.findMany({
-      where: eq(auditIssues.auditId, auditId),
-    }),
-  ]);
-
-  return { audit, pages, lighthouse, issues };
+async function hasAuditInOrganization(organizationId: string) {
+  const rows = await db
+    .select({ id: audits.id })
+    .from(audits)
+    .innerJoin(projects, eq(audits.projectId, projects.id))
+    .where(eq(projects.organizationId, organizationId))
+    .limit(1);
+  return rows.length > 0;
 }
 
 async function getLighthouseResultById(input: {
@@ -422,7 +430,9 @@ async function deleteAuditForProject(auditId: string, projectId: string) {
 }
 
 export const AuditRepository = {
+  schedules: AuditScheduleQueries,
   createAudit,
+  updateAuditStart,
   updateAuditProgress,
   completeAudit,
   failAudit,
@@ -432,13 +442,13 @@ export const AuditRepository = {
   insertLighthouseResults,
   getAuditForProject,
   getLatestAuditForProject,
-  getIssuesForAudit,
   getPagesForAudit,
-  countBlockedPages,
+  countPagesByFetchClass,
   hasPagesForAudit,
   getAuditsByProject,
-  getAuditUsageForUser,
-  getAuditResultsForProject,
+  getAuditUsageForOrganization,
+  countRunningAudits,
+  hasAuditInOrganization,
   getLighthouseResultById,
   deleteAuditForProject,
 } as const;

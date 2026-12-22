@@ -12,8 +12,8 @@ const mocks = vi.hoisted(() => ({
   fetch: vi.fn<typeof fetch>(),
 }));
 
-vi.mock("@/lib/auth", () => ({
-  getAuth: () => ({ api: { getAccessToken: mocks.getAccessToken } }),
+vi.mock("@/server/features/google/googleOAuth", () => ({
+  getGoogleAccessToken: mocks.getAccessToken,
 }));
 
 function jsonResponse(body: unknown, status = 200) {
@@ -27,7 +27,7 @@ function requestUrl(input: RequestInfo | URL): string {
 
 describe("ga4Client admin API", () => {
   beforeEach(() => {
-    mocks.getAccessToken.mockResolvedValue({ accessToken: "ga4_tok" });
+    mocks.getAccessToken.mockResolvedValue("ga4_tok");
     vi.stubGlobal("fetch", mocks.fetch);
   });
 
@@ -81,60 +81,137 @@ describe("ga4Client admin API", () => {
       },
     ]);
     expect(mocks.getAccessToken).toHaveBeenCalledWith({
-      body: {
-        providerId: "google-analytics",
-        userId: "u1",
-        accountId: "google-sub-a",
-      },
+      providerId: "google-analytics",
+      userId: "u1",
+      accountId: "google-sub-a",
     });
-    const secondUrl = mocks.fetch.mock.calls[1]?.[0];
-    const secondUrlText =
-      typeof secondUrl === "string"
-        ? secondUrl
-        : secondUrl instanceof URL
-          ? secondUrl.toString()
-          : secondUrl?.url;
-    expect(secondUrlText).toContain("pageToken=page-2");
+    expect(requestUrl(mocks.fetch.mock.calls[1][0])).toContain(
+      "pageToken=page-2",
+    );
     expect(mocks.getAccessToken).toHaveBeenCalledTimes(1);
   });
 
-  it("loads and validates the selected property's reporting metadata", async () => {
-    mocks.fetch.mockResolvedValue(
-      jsonResponse({
-        name: "properties/11",
-        displayName: "Site A",
-        timeZone: "America/New_York",
-        currencyCode: "USD",
-      }),
-    );
-    const property = await createGa4AdminClient({
+  it.each([
+    {
+      label: "a rejected grant",
+      respond: () =>
+        mocks.fetch.mockResolvedValue(jsonResponse({ error: "expired" }, 401)),
+      status: 401,
+    },
+    {
+      label: "a transport failure",
+      respond: () =>
+        mocks.fetch.mockRejectedValue(new TypeError("connection reset")),
+      status: 0,
+    },
+  ])(
+    "classifies $label as a typed admin error with status $status",
+    async ({ respond, status }) => {
+      respond();
+      const client = createGa4AdminClient({
+        userId: "u1",
+        ga4AccountId: "google-sub-a",
+      });
+      await expect(client.listProperties()).rejects.toBeInstanceOf(
+        Ga4AdminApiError,
+      );
+      await expect(client.listProperties()).rejects.toMatchObject({ status });
+    },
+  );
+
+  it("reads measurement settings when Google omits fields at their default value", async () => {
+    mocks.fetch
+      .mockResolvedValueOnce(
+        jsonResponse({
+          dataStreams: [
+            { name: "properties/11/dataStreams/22", type: "WEB_DATA_STREAM" },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({}))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          keyEvents: [
+            { eventName: "purchase", defaultValue: { currencyCode: "USD" } },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          customDimensions: [{ parameterName: "plan", scope: "EVENT" }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ customMetrics: [{ parameterName: "credits" }] }),
+      );
+    const client = createGa4AdminClient({
       userId: "u1",
       ga4AccountId: "google-sub-a",
-    }).getProperty("properties/11");
+    });
 
-    expect(property.timeZone).toBe("America/New_York");
-    expect(mocks.fetch.mock.calls[0]?.[0]).toBe(
-      "https://analyticsadmin.googleapis.com/v1beta/properties/11",
+    await expect(client.listDataStreams("properties/11")).resolves.toEqual([
+      {
+        name: "properties/11/dataStreams/22",
+        type: "WEB_DATA_STREAM",
+        displayName: "",
+      },
+    ]);
+    await expect(
+      client.getEnhancedMeasurementSettings("properties/11/dataStreams/22"),
+    ).resolves.toMatchObject({
+      streamEnabled: false,
+      siteSearchEnabled: false,
+    });
+    await expect(client.listKeyEvents("properties/11")).resolves.toEqual([
+      {
+        eventName: "purchase",
+        countingMethod: "COUNTING_METHOD_UNSPECIFIED",
+        defaultValue: { numericValue: 0, currencyCode: "USD" },
+      },
+    ]);
+    await expect(
+      client.listCustomDimensions("properties/11"),
+    ).resolves.toMatchObject([
+      { displayName: "", scope: "EVENT", disallowAdsPersonalization: false },
+    ]);
+    await expect(client.listCustomMetrics("properties/11")).resolves.toEqual([
+      {
+        parameterName: "credits",
+        displayName: "",
+        description: "",
+        measurementUnit: "MEASUREMENT_UNIT_UNSPECIFIED",
+        scope: "METRIC_SCOPE_UNSPECIFIED",
+        restrictedMetricType: [],
+      },
+    ]);
+  });
+
+  it("logs which field of a mismatched response failed, without its value", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.fetch.mockResolvedValueOnce(
+      jsonResponse({
+        keyEvents: [{ eventName: "purchase", custom: "secret" }],
+      }),
     );
-  });
 
-  it("classifies a rejected grant as a typed 401", async () => {
-    mocks.fetch.mockResolvedValue(jsonResponse({ error: "expired" }, 401));
     await expect(
       createGa4AdminClient({
         userId: "u1",
         ga4AccountId: "google-sub-a",
-      }).listProperties(),
-    ).rejects.toBeInstanceOf(Ga4AdminApiError);
-    await expect(
-      createGa4AdminClient({
-        userId: "u1",
-        ga4AccountId: "google-sub-a",
-      }).listProperties(),
-    ).rejects.toMatchObject({ status: 401 });
+      }).listKeyEvents("properties/11"),
+    ).rejects.toBeInstanceOf(Ga4MalformedResponseError);
+
+    expect(warn).toHaveBeenCalledWith(
+      "ga4.admin-malformed-response",
+      expect.objectContaining({
+        resource: "keyEvents",
+        issues: [expect.objectContaining({ path: "keyEvents.0.custom" })],
+      }),
+    );
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/secret|purchase/);
   });
 
-  it("throws a token error when Better Auth cannot mint an access token", async () => {
+  it("throws a token error when no access token can be minted", async () => {
     mocks.getAccessToken.mockRejectedValue(new Error("revoked"));
     await expect(
       createGa4AdminClient({
@@ -144,107 +221,16 @@ describe("ga4Client admin API", () => {
     ).rejects.toBeInstanceOf(Ga4TokenError);
   });
 
-  it("reads streams, enhanced measurement, key events, and custom definitions", async () => {
-    mocks.fetch
-      .mockResolvedValueOnce(
-        jsonResponse({
-          dataStreams: [
-            {
-              name: "properties/11/dataStreams/22",
-              type: "WEB_DATA_STREAM",
-              displayName: "Website",
-              webStreamData: {
-                measurementId: "G-ABC123",
-                defaultUri: "https://example.com",
-              },
-            },
-          ],
-        }),
-      )
-      .mockResolvedValueOnce(
-        jsonResponse({
-          streamEnabled: true,
-          scrollsEnabled: true,
-          outboundClicksEnabled: true,
-          siteSearchEnabled: true,
-          videoEngagementEnabled: true,
-          fileDownloadsEnabled: true,
-          pageChangesEnabled: true,
-          formInteractionsEnabled: false,
-          searchQueryParameter: "q,s",
-        }),
-      )
-      .mockResolvedValueOnce(
-        jsonResponse({
-          keyEvents: [
-            {
-              eventName: "purchase",
-              countingMethod: "ONCE_PER_EVENT",
-              custom: false,
-            },
-          ],
-        }),
-      )
-      .mockResolvedValueOnce(
-        jsonResponse({
-          customDimensions: [
-            {
-              parameterName: "content_type",
-              displayName: "Content type",
-              scope: "EVENT",
-            },
-          ],
-        }),
-      )
-      .mockResolvedValueOnce(
-        jsonResponse({
-          customMetrics: [
-            {
-              parameterName: "quality_score",
-              displayName: "Quality score",
-              measurementUnit: "STANDARD",
-              scope: "EVENT",
-            },
-          ],
-        }),
-      );
-    const client = createGa4AdminClient({
-      userId: "u1",
-      ga4AccountId: "google-sub-a",
-    });
-
-    const streams = await client.listDataStreams("properties/11");
-    const enhanced = await client.getEnhancedMeasurementSettings(
-      "properties/11/dataStreams/22",
+  it("reports a token endpoint timeout as an outage, not a revoked grant", async () => {
+    mocks.getAccessToken.mockRejectedValue(
+      new DOMException("timed out", "TimeoutError"),
     );
-    const keyEvents = await client.listKeyEvents("properties/11");
-    const dimensions = await client.listCustomDimensions("properties/11");
-    const metrics = await client.listCustomMetrics("properties/11");
-
-    expect(streams[0]?.webStreamData?.measurementId).toBe("G-ABC123");
-    expect(enhanced.siteSearchEnabled).toBe(true);
-    expect(keyEvents[0]?.eventName).toBe("purchase");
-    expect(dimensions[0]?.parameterName).toBe("content_type");
-    expect(metrics[0]?.parameterName).toBe("quality_score");
-    expect(mocks.fetch.mock.calls.map((call) => requestUrl(call[0]))).toEqual([
-      "https://analyticsadmin.googleapis.com/v1alpha/properties/11/dataStreams?pageSize=200",
-      "https://analyticsadmin.googleapis.com/v1alpha/properties/11/dataStreams/22/enhancedMeasurementSettings",
-      "https://analyticsadmin.googleapis.com/v1beta/properties/11/keyEvents?pageSize=200",
-      "https://analyticsadmin.googleapis.com/v1beta/properties/11/customDimensions?pageSize=200",
-      "https://analyticsadmin.googleapis.com/v1beta/properties/11/customMetrics?pageSize=200",
-    ]);
-    expect(mocks.getAccessToken).toHaveBeenCalledTimes(1);
-  });
-
-  it("converts transport failures to a typed upstream error", async () => {
-    mocks.fetch.mockRejectedValue(new TypeError("connection reset"));
-
     await expect(
       createGa4AdminClient({
         userId: "u1",
         ga4AccountId: "google-sub-a",
       }).listProperties(),
-    ).rejects.toMatchObject({ status: 0 });
+    ).rejects.toBeInstanceOf(Ga4AdminApiError);
   });
 });
 
@@ -261,11 +247,14 @@ const reportRequest = {
 
 describe("ga4Client data API", () => {
   beforeEach(() => {
-    mocks.getAccessToken.mockResolvedValue({ accessToken: "token" });
+    mocks.getAccessToken.mockResolvedValue("token");
     vi.stubGlobal("fetch", mocks.fetch);
   });
 
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
 
   it("posts a fixed report to the selected property with its dedicated grant", async () => {
     mocks.fetch.mockResolvedValue(
@@ -289,11 +278,9 @@ describe("ga4Client data API", () => {
 
     expect(result.rowCount).toBe(1);
     expect(mocks.getAccessToken).toHaveBeenCalledWith({
-      body: {
-        providerId: "google-analytics",
-        userId: "user_1",
-        accountId: "account_1",
-      },
+      providerId: "google-analytics",
+      userId: "user_1",
+      accountId: "account_1",
     });
     expect(mocks.fetch).toHaveBeenCalledWith(
       "https://analyticsdata.googleapis.com/v1beta/properties/123:runReport",
@@ -327,24 +314,47 @@ describe("ga4Client data API", () => {
     expect(mocks.getAccessToken).toHaveBeenCalledTimes(1);
   });
 
-  it("classifies quota failures and retains a safe retry delay", async () => {
-    mocks.fetch.mockResolvedValue(
-      new Response('{"error":{"message":"private upstream detail"}}', {
-        status: 429,
-        headers: { "retry-after": "120" },
-      }),
-    );
+  it("returns a report Google accepts after refusing it with a 429", async () => {
+    vi.useFakeTimers();
+    mocks.fetch
+      .mockResolvedValueOnce(new Response("{}", { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ rowCount: 0 }));
     const promise = createGa4DataClient({
       userId: "user_1",
       ga4AccountId: "account_1",
       propertyId: "properties/123",
     }).runReport(reportRequest);
 
-    await expect(promise).rejects.toBeInstanceOf(Ga4DataApiError);
-    await expect(promise).rejects.toMatchObject({
+    await vi.runAllTimersAsync();
+
+    await expect(promise).resolves.toMatchObject({ rowCount: 0 });
+    expect(mocks.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives up on a report Google keeps refusing, keeping a safe retry delay", async () => {
+    vi.useFakeTimers();
+    mocks.fetch.mockImplementation(
+      async () =>
+        new Response('{"error":{"message":"private upstream detail"}}', {
+          status: 429,
+          headers: { "retry-after": "120" },
+        }),
+    );
+    const promise = createGa4DataClient({
+      userId: "user_1",
+      ga4AccountId: "account_1",
+      propertyId: "properties/123",
+    }).runReport(reportRequest);
+    const rejection = expect(promise).rejects.toMatchObject({
       status: 429,
       retryAfterSeconds: 120,
     });
+
+    await vi.runAllTimersAsync();
+
+    await rejection;
+    await expect(promise).rejects.toBeInstanceOf(Ga4DataApiError);
+    expect(mocks.fetch).toHaveBeenCalledTimes(3);
   });
 
   it("retains only safe Google error categories from a rejected request", async () => {

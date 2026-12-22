@@ -1,43 +1,58 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
+import { useMutation } from "@tanstack/react-query";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
-import { OnboardingAccountMenu } from "@/client/features/onboarding/OnboardingAccountMenu";
+import { PlanPageAccountMenu } from "@/client/features/billing/PlanPageAccountMenu";
 import { PostSignupOnboarding } from "@/client/features/onboarding/PostSignupOnboarding";
+import { projectsQueryOptions } from "@/client/features/projects/projectQueries";
 import {
-  buildOnboardingPayload,
+  ONBOARDING_STEPS,
   ONBOARDING_LAST_STEP,
-  type OnboardingAnswers,
   onboardingAnswersQueryOptions,
-  restoreOnboardingAnswers,
 } from "@/client/features/onboarding/onboardingModel";
 import { captureClientEvent } from "@/client/lib/posthog";
 import { queryClient } from "@/client/tanstack-db";
 import { useSession } from "@/lib/auth-client";
+import { normalizeAuthRedirect } from "@/lib/auth-redirect";
 import { saveOnboardingAnswers } from "@/serverFunctions/onboarding";
-
-const ONBOARDING_EXISTING_USER_CUTOFF = "2026-05-27T00:00:00.000Z";
+import { pageHead } from "@/client/lib/pageHead";
 
 const clampStep = (step: number) =>
   Math.min(Math.max(0, Math.trunc(step)), ONBOARDING_LAST_STEP);
 
 export const Route = createFileRoute("/_authenticated/onboarding/")({
+  head: () => pageHead("Get started"),
   // The app renders inside ClientOnly, and this guard reads account-scoped data
   // through a module-scoped query client. Keep it out of server requests so one
   // worker isolate cannot reuse another account's cached onboarding state.
   ssr: false,
   // Step lives in the URL so it survives refresh and works with back/forward.
-  validateSearch: (search: Record<string, unknown>): { step: number } => {
+  // `domain` arrives from sign-up when the visitor checked a site with the
+  // marketing site's free keyword tool. `redirect` is the app page the user
+  // asked for before useOnboardingRedirect sent them here.
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { step: number; domain?: string; redirect?: string } => {
     const raw = Number(search.step);
-    return { step: Number.isFinite(raw) ? clampStep(raw) : 0 };
+    return {
+      step: Number.isFinite(raw) ? clampStep(raw) : 0,
+      domain: typeof search.domain === "string" ? search.domain : undefined,
+      redirect:
+        typeof search.redirect === "string"
+          ? normalizeAuthRedirect(search.redirect)
+          : undefined,
+    };
   },
-  // Send users who already finished onboarding home before rendering. Running
-  // this in beforeLoad (not a component effect) means it can't race with the
-  // navigation we trigger after the final step.
-  beforeLoad: async () => {
+  beforeLoad: async ({ search, location }) => {
     const data = await queryClient.ensureQueryData(
       onboardingAnswersQueryOptions(),
     );
-    if (data.completedAt) {
+    // OAuth can finish in another tab. A reload of this visit should still
+    // show the first task, while a fresh visit goes home as usual.
+    const resumingAgentStep =
+      search.step === ONBOARDING_LAST_STEP &&
+      "onboardingAgentVisit" in location.state &&
+      location.state.onboardingAgentVisit === true;
+    if (data.completedAt && !resumingAgentStep) {
       throw redirect({ to: "/", replace: true });
     }
   },
@@ -46,110 +61,100 @@ export const Route = createFileRoute("/_authenticated/onboarding/")({
 
 function OnboardingPage() {
   const { data: session } = useSession();
-  const onboardingQuery = useQuery(onboardingAnswersQueryOptions());
-
-  if (!onboardingQuery.data) {
-    return null;
-  }
-
-  const userCreatedAt = onboardingQuery.data.userCreatedAt
-    ? Date.parse(onboardingQuery.data.userCreatedAt)
-    : Date.now();
-  const isExistingUser =
-    userCreatedAt < Date.parse(ONBOARDING_EXISTING_USER_CUTOFF);
-  const firstName = session?.user?.name?.split(" ")[0] || "";
-
-  return (
-    <OnboardingFlow
-      firstName={firstName}
-      isExistingUser={isExistingUser}
-      initialAnswers={restoreOnboardingAnswers(onboardingQuery.data.answers)}
-      email={session?.user?.email}
-    />
-  );
-}
-
-function OnboardingFlow({
-  firstName,
-  isExistingUser,
-  initialAnswers,
-  email,
-}: {
-  firstName: string;
-  isExistingUser: boolean;
-  initialAnswers: OnboardingAnswers;
-  email: string | undefined;
-}) {
   const navigate = useNavigate();
-  const { step } = Route.useSearch();
-  const [answers, setAnswers] = useState<OnboardingAnswers>(initialAnswers);
+  const { step, domain, redirect: returnTo } = Route.useSearch();
 
   const saveMutation = useMutation({
-    mutationFn: (extra: { completed?: boolean }) =>
-      saveOnboardingAnswers({
-        data: buildOnboardingPayload(answers, step, extra),
-      }),
-    onError: (error) => {
-      console.error("Failed to save onboarding answers", error);
+    mutationFn: async () => {
+      await saveOnboardingAnswers({ data: { completed: true } });
+      // Refresh the route guard's inactive query before leaving the wizard.
+      await queryClient.invalidateQueries(
+        { queryKey: ["onboardingAnswers"], refetchType: "all" },
+        { throwOnError: true },
+      );
     },
   });
 
-  const goToStep = (next: number) =>
-    void navigate({ to: "/onboarding", search: { step: clampStep(next) } });
-
-  const handleNext = () => {
-    if (step === 0) {
-      captureClientEvent("onboarding:interests_selected", {
-        interests: answers.selectedInterests,
-        interest_other: answers.interestOther.trim() || undefined,
-      });
+  // Pageviews drop the query string, `?step=` included, so each step reports
+  // itself.
+  useEffect(() => {
+    // The dashboard exit replaces this history entry, clearing the marker.
+    if (step === ONBOARDING_LAST_STEP) {
+      window.history.replaceState(
+        { ...window.history.state, onboardingAgentVisit: true },
+        "",
+      );
     }
-    saveMutation.mutate({});
-    goToStep(step + 1);
-  };
+    captureClientEvent("onboarding:step_viewed", {
+      step,
+      step_name: ONBOARDING_STEPS[step],
+    });
+  }, [step]);
+
+  const goToStep = (next: number) =>
+    void navigate({
+      to: "/onboarding",
+      search: { step: clampStep(next), domain, redirect: returnTo },
+    });
+
+  const handleNext = () => goToStep(step + 1);
 
   const handleSkip = () => {
-    saveMutation.mutate({});
-    captureClientEvent("onboarding:step_skipped", { step });
+    captureClientEvent("onboarding:step_skipped", {
+      step,
+      step_name: ONBOARDING_STEPS[step],
+    });
     goToStep(step + 1);
   };
 
   const handleFinish = async () => {
+    if (saveMutation.isPending) return;
     try {
-      await saveMutation.mutateAsync({ completed: true });
-      // Refresh the shared cache so the destination's onboarding-redirect guard
-      // sees the completed state and doesn't bounce the user back here.
-      await queryClient.invalidateQueries({ queryKey: ["onboardingAnswers"] });
+      if (!saveMutation.isSuccess) await saveMutation.mutateAsync();
     } catch {
-      // Already logged by the mutation's onError; still navigate the user on.
+      // Keep the user here to retry; an unsaved completion would redirect back.
+      return;
     }
-    captureClientEvent("onboarding:completed", {
-      interests: answers.selectedInterests,
-      work_for: answers.workFor,
-      source: answers.source,
-    });
-    // The dashboard's onboarding checklist owns MCP coaching now.
-    void navigate({ to: "/", replace: true });
+    // Visitors who signed up from the free keyword check came to see the rest
+    // of its results, so land them on the saved website's keywords ranking
+    // #4-20 instead of the dashboard.
+    if (domain) {
+      const [project] = await queryClient
+        .fetchQuery(projectsQueryOptions())
+        .catch(() => []);
+      if (project?.domain) {
+        void navigate({
+          to: "/p/$projectId/domain",
+          params: { projectId: project.id },
+          search: {
+            domain: project.domain,
+            minRank: 4,
+            maxRank: 20,
+            sort: "volume",
+          },
+          replace: true,
+        });
+        return;
+      }
+    }
+    void navigate({ href: returnTo ?? "/", replace: true });
   };
 
   return (
     <PostSignupOnboarding
-      firstName={firstName}
-      title={isExistingUser ? "Tell us about your work" : undefined}
-      helperText={
-        isExistingUser
-          ? "A little context helps us decide where to focus. You can also reach me anytime at ben@openseo.so."
-          : undefined
-      }
       step={step}
-      answers={answers}
-      onAnswersChange={setAnswers}
       onNext={handleNext}
       onBack={() => goToStep(step - 1)}
+      onStepChange={goToStep}
       onSkip={handleSkip}
+      onConnected={() => {
+        if (saveMutation.isIdle) saveMutation.mutate();
+      }}
       onFinish={handleFinish}
+      suggestedDomain={domain}
       isSaving={saveMutation.isPending}
-      accountMenu={<OnboardingAccountMenu email={email} />}
+      isComplete={saveMutation.isSuccess}
+      accountMenu={<PlanPageAccountMenu email={session?.user?.email} />}
     />
   );
 }

@@ -1,140 +1,336 @@
-import * as React from "react";
+import { useId, useState } from "react";
+import { projectsQueryOptions } from "@/client/features/projects/projectQueries";
 import { useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { FolderDashedIcon } from "@phosphor-icons/react";
 import { toast } from "sonner";
+import { z } from "zod";
+import { revalidateLogic } from "@tanstack/react-form";
+import { Btn, ConfirmAction, SectionMessage } from "@/client/components/optic";
+import { useAppForm } from "@/client/components/form/useAppForm";
+import {
+  aiTrackerQueryOptions,
+  aiVisibilityKey,
+} from "@/client/features/ai-visibility/shared";
 import { ProjectMarketFields } from "@/client/features/projects/ProjectMarketFields";
-import { getStandardErrorMessage } from "@/client/lib/error-messages";
+import {
+  GhostRows,
+  LoadError,
+  Row,
+  Section,
+} from "@/client/features/settings/optic/layout";
 import {
   clearLastProjectId,
   getLastProjectId,
 } from "@/client/lib/active-project";
-import {
-  archiveProject,
-  getProjects,
-  updateProject,
-} from "@/serverFunctions/projects";
+import { getFieldError } from "@/client/lib/forms";
+import { toastInitialAudit } from "@/client/features/projects/initialAuditToast";
+import { archiveProject, updateProject } from "@/serverFunctions/projects";
+import { isEveryAppClientAuthMode } from "@/lib/auth-mode";
+import { isDefaultProjectName } from "@/shared/ai-visibility";
 import type { ProjectSummary } from "./types";
 
 export function ProjectGeneralSettings({ projectId }: { projectId: string }) {
-  const projectsQuery = useQuery({
-    queryKey: ["projects"],
-    queryFn: () => getProjects(),
-  });
-  const projects = projectsQuery.data ?? [];
-  const project = projects.find((entry) => entry.id === projectId) ?? null;
+  const projectsQuery = useQuery(projectsQueryOptions());
+  const projects = projectsQuery.data;
 
-  if (!project) {
+  if (projectsQuery.isPending) {
     return (
-      <div className="flex justify-center py-10">
-        <span className="loading loading-spinner loading-md" />
-      </div>
+      <Section title="General">
+        <GhostRows rows={3} label="Loading the project" />
+      </Section>
     );
   }
-
+  if (!projects) {
+    return (
+      <Section title="General">
+        <LoadError
+          error={projectsQuery.error}
+          fallback="Failed to load the project."
+          onRetry={() => void projectsQuery.refetch()}
+          retrying={projectsQuery.isFetching}
+        />
+      </Section>
+    );
+  }
+  const project = projects.find((entry) => entry.id === projectId);
+  if (!project) {
+    return (
+      <Section title="General">
+        <SectionMessage
+          icon={FolderDashedIcon}
+          title="This project was not found"
+        >
+          It may have been archived or deleted. Pick another one on the Projects
+          page.
+        </SectionMessage>
+      </Section>
+    );
+  }
   return (
-    <div className="space-y-8">
+    <>
+      {projectsQuery.isError ? (
+        <LoadError
+          error={projectsQuery.error}
+          fallback="Failed to refresh the project."
+          onRetry={() => void projectsQuery.refetch()}
+          retrying={projectsQuery.isFetching}
+        />
+      ) : null}
       {/* key resets the form's local state when switching between projects */}
       <GeneralSection key={project.id} project={project} />
-      <DangerSection project={project} canArchive={projects.length > 1} />
-    </div>
+      <ArchiveSection project={project} canArchive={projects.length > 1} />
+    </>
   );
 }
+
+const generalSchema = z.object({
+  name: z.string().trim().min(1, "Enter a project name."),
+  domain: z.string(),
+  market: z.object({ locationCode: z.number(), languageCode: z.string() }),
+});
 
 function GeneralSection({ project }: { project: ProjectSummary }) {
   const queryClient = useQueryClient();
-  const [name, setName] = React.useState(project.name);
-  const [domain, setDomain] = React.useState(project.domain ?? "");
-  const [market, setMarket] = React.useState({
-    locationCode: project.locationCode,
-    languageCode: project.languageCode,
-  });
+  const nameId = useId();
+  const domainId = useId();
+  const [keepBrand, setKeepBrand] = useState(false);
 
   const updateMutation = useMutation({
-    mutationFn: () =>
+    mutationFn: (values: z.infer<typeof generalSchema>) =>
       updateProject({
         data: {
           projectId: project.id,
-          name: name.trim(),
-          domain: domain.trim() || undefined,
-          ...market,
+          name: values.name.trim(),
+          // Keep tracking saves the old name as the brand, with the rename.
+          brandName:
+            keepBrand && values.name.trim() !== project.name
+              ? project.name
+              : undefined,
+          domain: values.domain.trim() || undefined,
+          ...values.market,
         },
       }),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["projects"] });
+    onSuccess: async (saved) => {
+      if (
+        saved.locationCode !== project.locationCode ||
+        saved.languageCode !== project.languageCode
+      ) {
+        // An omitted market in a search URL now means something different.
+        // Drop the in-memory results without automatically rerunning paid
+        // searches. The server checks the resolved market on disk restores.
+        for (const feature of [
+          "keywordResearch",
+          "serpAnalysis",
+          "domain-overview",
+          "domain-keywords",
+          "domain-pages",
+        ]) {
+          queryClient.removeQueries({ queryKey: [feature, project.id] });
+          queryClient.removeQueries({
+            queryKey: ["search-preview", feature, project.id],
+          });
+        }
+      }
+      await queryClient.invalidateQueries({
+        queryKey: projectsQueryOptions().queryKey,
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["dashboardActivation", project.id],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["dashboardOverview", project.id],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: aiVisibilityKey(project.id),
+      });
+      setKeepBrand(false);
       toast.success("Project updated");
+      toastInitialAudit(saved.initialAudit);
     },
-    onError: (error) =>
-      toast.error(getStandardErrorMessage(error, "Failed to update project")),
   });
 
-  const isDirty =
-    name.trim() !== project.name ||
-    (domain.trim() || "") !== (project.domain ?? "") ||
-    market.locationCode !== project.locationCode ||
-    market.languageCode !== project.languageCode;
-
-  const handleSubmit = (event: React.FormEvent) => {
-    event.preventDefault();
-    if (updateMutation.isPending) return;
-    if (!name.trim()) {
-      toast.error("Project name is required");
-      return;
-    }
-    updateMutation.mutate();
-  };
+  const form = useAppForm({
+    defaultValues: {
+      name: project.name,
+      domain: project.domain ?? "",
+      market: {
+        locationCode: project.locationCode,
+        languageCode: project.languageCode,
+      },
+    },
+    validationLogic: revalidateLogic(),
+    validators: { onDynamic: generalSchema },
+    onSubmit: async ({ value, formApi }) => {
+      await updateMutation.mutateAsync(value);
+      // The saved values are the new baseline, so Save disables again. An edit
+      // made while the save ran replaces the values object, and then the form
+      // keeps that edit and Save stays on.
+      if (formApi.state.values === value) formApi.reset(value);
+    },
+  });
 
   return (
-    <section className="space-y-3">
-      <h2 className="text-sm font-medium text-base-content/50">General</h2>
-      <form onSubmit={handleSubmit} className="space-y-4">
-        <label className="flex flex-col gap-1.5 text-sm">
-          <span className="font-medium">Name</span>
-          <input
-            type="text"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            maxLength={120}
-            className="input input-bordered w-full"
-          />
-        </label>
+    <form.AppForm>
+      <form.Form>
+        <Section
+          title="General"
+          footer={
+            <>
+              <form.Subscribe selector={(state) => state.values.name}>
+                {(name) => (
+                  <BrandChangeNote
+                    project={project}
+                    name={name}
+                    keeping={keepBrand}
+                    onKeep={() => setKeepBrand(true)}
+                  />
+                )}
+              </form.Subscribe>
+              <form.Subscribe
+                selector={(state) => [state.isDefaultValue, state.isSubmitting]}
+              >
+                {([isDefaultValue, isSubmitting]) => (
+                  <Btn
+                    type="submit"
+                    variant="primary"
+                    disabled={isDefaultValue}
+                    pending={isSubmitting}
+                  >
+                    Save changes
+                  </Btn>
+                )}
+              </form.Subscribe>
+            </>
+          }
+        >
+          <form.Field name="name">
+            {(field) => {
+              const error = getFieldError(field.state.meta.errors);
+              return (
+                <Row
+                  field
+                  label="Name"
+                  htmlFor={nameId}
+                  error={error}
+                  hintId={`${nameId}-hint`}
+                >
+                  <input
+                    id={nameId}
+                    className="o-input"
+                    name={field.name}
+                    value={field.state.value}
+                    onChange={(event) => field.handleChange(event.target.value)}
+                    onBlur={field.handleBlur}
+                    maxLength={120}
+                    required
+                    aria-invalid={error ? true : undefined}
+                    aria-describedby={error ? `${nameId}-hint` : undefined}
+                  />
+                </Row>
+              );
+            }}
+          </form.Field>
 
-        <label className="flex flex-col gap-1.5 text-sm">
-          <span className="font-medium">
-            Domain <span className="text-base-content/50">(optional)</span>
-          </span>
-          <input
-            type="text"
-            value={domain}
-            onChange={(event) => setDomain(event.target.value)}
-            placeholder="example.com"
-            maxLength={255}
-            className="input input-bordered w-full"
-          />
-        </label>
+          <form.Field name="domain">
+            {(field) => (
+              <Row
+                field
+                label={
+                  <>
+                    Website<span className="o-ws-opt">optional</span>
+                  </>
+                }
+                htmlFor={domainId}
+                description={
+                  isEveryAppClientAuthMode()
+                    ? "Adding your website starts a 50-page site audit."
+                    : "Adding your website starts a 50-page scan with JavaScript rendering. Rendering uses your credits."
+                }
+              >
+                <input
+                  id={domainId}
+                  className="o-input"
+                  name={field.name}
+                  value={field.state.value}
+                  onChange={(event) => field.handleChange(event.target.value)}
+                  onBlur={field.handleBlur}
+                  placeholder="example.com"
+                  maxLength={255}
+                />
+              </Row>
+            )}
+          </form.Field>
 
-        <div className="flex flex-col gap-1.5">
-          <ProjectMarketFields value={market} onChange={setMarket} />
-          <span className="text-xs text-base-content/50">
-            Keyword, SERP, and domain data uses this country and language unless
-            a call asks for a different one.
-          </span>
-        </div>
-
-        <div className="flex justify-end">
-          <button
-            type="submit"
-            className="btn btn-primary btn-sm"
-            disabled={updateMutation.isPending || !isDirty}
-          >
-            Save changes
-          </button>
-        </div>
-      </form>
-    </section>
+          <form.Field name="market">
+            {(field) => (
+              <Row
+                field
+                labeled
+                label="Market"
+                description="Keyword, SERP, and domain data uses this country and language unless a call asks for a different one."
+              >
+                <ProjectMarketFields
+                  value={field.state.value}
+                  onChange={field.handleChange}
+                />
+              </Row>
+            )}
+          </form.Field>
+        </Section>
+      </form.Form>
+    </form.AppForm>
   );
 }
 
-function DangerSection({
+/**
+ * With no brand name saved, Prompt Tracking follows the project name. This says
+ * so before a rename saves, for projects it would affect.
+ */
+function BrandChangeNote({
+  project,
+  name,
+  keeping,
+  onKeep,
+}: {
+  project: ProjectSummary;
+  name: string;
+  keeping: boolean;
+  onKeep: () => void;
+}) {
+  const renamed = name.trim();
+  const changing =
+    !project.brandName &&
+    !!renamed &&
+    renamed !== project.name &&
+    !isDefaultProjectName(project.name) &&
+    !isDefaultProjectName(renamed);
+  const tracker = useQuery({
+    ...aiTrackerQueryOptions(project.id),
+    enabled: changing,
+  });
+  if (!changing || !tracker.data?.configured) return null;
+  if (keeping)
+    return (
+      <p className="o-ws-foot-note">
+        We’ll keep tracking “{project.name}” in AI search.
+      </p>
+    );
+  return (
+    <p className="o-ws-foot-note">
+      We’ll start checking for “{renamed}” in AI search.{" "}
+      <button
+        type="button"
+        className="o-ws-link o-ws-text-btn"
+        onClick={onKeep}
+      >
+        Keep tracking “{project.name}”
+      </button>
+    </p>
+  );
+}
+
+function ArchiveSection({
   project,
   canArchive,
 }: {
@@ -143,73 +339,53 @@ function DangerSection({
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const [confirming, setConfirming] = React.useState(false);
-
+  const [confirming, setConfirming] = useState(false);
   const archiveMutation = useMutation({
     mutationFn: () => archiveProject({ data: { projectId: project.id } }),
     onSuccess: async () => {
       if (getLastProjectId() === project.id) clearLastProjectId();
-      await queryClient.invalidateQueries({ queryKey: ["projects"] });
+      await queryClient.invalidateQueries({
+        queryKey: projectsQueryOptions().queryKey,
+      });
       toast.success("Project archived");
+      setConfirming(false);
       // Re-resolve to a remaining project via the landing redirect.
       void navigate({ to: "/" });
     },
-    onError: (error) =>
-      toast.error(getStandardErrorMessage(error, "Failed to archive project")),
   });
 
   return (
-    <section className="space-y-3 border-t border-base-300 pt-8">
-      <h2 className="text-sm font-medium text-base-content/50">
-        Archive project
-      </h2>
-
+    <Section title="Archive">
+      <Row
+        label="Archive this project"
+        description={
+          canArchive
+            ? "It leaves your workspace and its scheduled rank tracking stops. You can restore it later from the Projects page."
+            : "You can't archive your only project."
+        }
+      >
+        <Btn
+          variant="danger"
+          size="sm"
+          disabled={!canArchive}
+          aria-label={`Archive ${project.name}`}
+          onClick={() => setConfirming(true)}
+        >
+          Archive project
+        </Btn>
+      </Row>
       {confirming ? (
-        <div className="space-y-3">
-          <p className="text-sm text-base-content/70">
-            Archiving{" "}
-            <span className="font-medium text-base-content">
-              {project.name}
-            </span>{" "}
-            removes it from your workspace and stops its scheduled rank
-            tracking. You can restore it later from the Projects page.
-          </p>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              className="btn btn-error btn-sm"
-              onClick={() => archiveMutation.mutate()}
-              disabled={archiveMutation.isPending}
-            >
-              Yes, archive project
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => setConfirming(false)}
-              disabled={archiveMutation.isPending}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className="flex items-center justify-between gap-4">
-          <p className="text-sm text-base-content/60">
-            {canArchive
-              ? "Archive this project to remove it from your workspace."
-              : "You can't archive your only project."}
-          </p>
-          <button
-            type="button"
-            className="btn btn-outline btn-error btn-sm shrink-0"
-            onClick={() => setConfirming(true)}
-            disabled={!canArchive}
-          >
-            Archive project
-          </button>
-        </div>
-      )}
-    </section>
+        <ConfirmAction
+          title={`Archive “${project.name}”?`}
+          confirmLabel="Archive project"
+          pending={archiveMutation.isPending}
+          onClose={() => setConfirming(false)}
+          onConfirm={() => archiveMutation.mutate()}
+        >
+          It leaves your workspace and its scheduled rank tracking stops. Its
+          data stays, and you can restore it from the Projects page.
+        </ConfirmAction>
+      ) : null}
+    </Section>
   );
 }

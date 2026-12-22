@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { AppError } from "@/server/lib/errors";
+import { withReportedCharge } from "@/server/billing/searchCharges";
 import type { DataforseoErrorClassifier } from "@/server/lib/dataforseo/core";
+import type { ErrorCode } from "@/shared/error-codes";
 
 // ---------------------------------------------------------------------------
 // Billing envelope — the load-bearing seam that carries each call's USD cost
@@ -36,14 +38,22 @@ export class DataforseoChargedTaskError extends AppError {
      * a non-reportable VALIDATION_ERROR.
      */
     public readonly isInvalidField = false,
+    /**
+     * Classification for the failure. Defaults to INTERNAL_ERROR (our bug);
+     * DataForSEO's own backend failures pass UPSTREAM_UNAVAILABLE so the user
+     * sees "provider temporarily unavailable" and the flake isn't captured as
+     * an app exception.
+     */
+    code: ErrorCode = "INTERNAL_ERROR",
+    details?: Record<string, string>,
   ) {
-    super("INTERNAL_ERROR", message);
+    super(code, message, details);
     this.name = "DataforseoChargedTaskError";
   }
 }
 
-// The SDK types cost / path / result_count as optional with no runtime
-// validation, so this is the one guard that guarantees we can bill a call.
+// cost / path / result_count arrive from the wire untyped and optional, so
+// this is the one guard that guarantees we can bill a call.
 const billingMetadataSchema = z.object({
   path: z.array(z.string()),
   cost: z.number(),
@@ -65,6 +75,21 @@ export interface DataforseoResponseLike<T extends DataforseoTaskLike> {
   status_message?: string;
   tasks?: T[];
   [key: string]: unknown;
+}
+
+/** `task.result[0]` entry carrying an `items` list — the common live-endpoint
+ *  shape. The index signature covers per-endpoint extras (`check_url`, …). */
+export interface DataforseoItemsResult<TItem> {
+  items?: TItem[] | null;
+  total_count?: number | null;
+  [key: string]: unknown;
+}
+
+/** Task whose `result` entries follow the `items` shape. Item types are the
+ *  caller's claim about the payload (as the SDK's were); fields we act on are
+ *  Zod-validated by the section fetchers. */
+export interface DataforseoItemsTask<TItem> extends DataforseoTaskLike {
+  result?: DataforseoItemsResult<TItem>[];
 }
 
 function tryBuildTaskBilling(task: unknown): DataforseoApiCallCost | null {
@@ -91,6 +116,11 @@ export function buildTaskBilling(
 
 const INVALID_FIELD_MESSAGE_RE = /Invalid Field:\s*'([^']+)'/i;
 
+/** The request field a DataForSEO validation rejection names, if any. */
+export function invalidFieldName(message: string): string | null {
+  return message.match(INVALID_FIELD_MESSAGE_RE)?.[1] ?? null;
+}
+
 /**
  * DataForSEO echoes the posted request params back on `task.data`. Its
  * validation rejections are opaque ("Invalid Field: 'target'.") and name the
@@ -102,10 +132,8 @@ function describeInvalidField(
   message: string,
   task: DataforseoTaskLike,
 ): string {
-  const match = message.match(INVALID_FIELD_MESSAGE_RE);
-  if (!match) return message;
-  const field = match[1];
-  if (!isRecord(task.data)) return message;
+  const field = invalidFieldName(message);
+  if (!field || !isRecord(task.data)) return message;
   const value = task.data[field];
   if (value === undefined) return message;
   return `${message} (sent ${field}=${JSON.stringify(value)})`;
@@ -121,6 +149,120 @@ export function isNoResultsTask(task: DataforseoTaskLike): boolean {
   return (
     task.status_message?.toLowerCase().includes("no search results") ?? false
   );
+}
+
+/**
+ * Status codes where DataForSEO's own backend failed, returned on an HTTP 200
+ * with a failed task. These are provider flakes, not our bug, so they classify
+ * as UPSTREAM_UNAVAILABLE: the customer gets the retry-in-a-moment message
+ * instead of a generic "unexpected error", and the flake isn't captured.
+ *
+ * An explicit list, not a `>= 50000` range: 40101 "Internal SE Server Error."
+ * is the one that actually fires (by far our loudest captured exception) and it
+ * sits in the 40000 family, while 50100 "Not Implemented." means we posted a
+ * non-existing task or parameter — our bug, and it must stay reportable.
+ * Likewise 50001 "Error While Checking the Balance." stays visible.
+ * @see https://docs.dataforseo.com/v3/appendix/errors/
+ */
+const UPSTREAM_FAILURE_STATUS_CODES = new Set([
+  40101, // Internal SE Server Error.
+  40103, // Task execution failed, please try to resubmit.
+  50000, // Internal Error.
+  50301, // 3rd Party API Service Unavailable.
+  50302, // Internal 3rd Party API Service Unavailable.
+  50303, // Update in progress. Please try after a few minutes.
+  50304, // This function temporarily unavailable.
+  50401, // Internal Error - Timeout.
+  50402, // Target page took too long to respond.
+]);
+
+export function isUpstreamFailureStatus(
+  statusCode: number | undefined,
+): boolean {
+  return (
+    statusCode !== undefined && UPSTREAM_FAILURE_STATUS_CODES.has(statusCode)
+  );
+}
+
+// A positive cost rules out a free retry even when the response lacks the
+// path needed to build a billable task. Never infer a charge from error text.
+export function dataforseoChargeUsd(response: unknown): number {
+  const cost = (value: unknown) =>
+    isRecord(value) &&
+    typeof value.cost === "number" &&
+    Number.isFinite(value.cost) &&
+    value.cost > 0
+      ? value.cost
+      : 0;
+  const total = cost(response);
+  if (total || !isRecord(response) || !Array.isArray(response.tasks))
+    return total;
+  // The envelope total already includes the individual tasks.
+  let sum = 0;
+  for (const task of response.tasks) sum += cost(task);
+  return sum;
+}
+
+function failureDetails(status: number | undefined, response: unknown) {
+  const costUsd = dataforseoChargeUsd(response);
+  return isUpstreamFailureStatus(status) || costUsd > 0
+    ? {
+        provider: "dataforseo",
+        ...(typeof status === "number" && { providerStatus: String(status) }),
+        ...(costUsd > 0 && { chargedUsd: String(costUsd) }),
+      }
+    : undefined;
+}
+
+/**
+ * Error for a response whose top-level status isn't a success. DataForSEO
+ * reports whole-request outages there too (a top-level 50000 "Internal Server
+ * Error."), so those classify as UPSTREAM_UNAVAILABLE exactly like a failed
+ * task does.
+ */
+export function failedResponseError<T extends DataforseoTaskLike>(
+  response: DataforseoResponseLike<T> | null,
+  fallbackMessage: string,
+): AppError {
+  const message = response?.status_message || fallbackMessage;
+  const status = response?.status_code;
+  return new AppError(
+    isUpstreamFailureStatus(status) ? "UPSTREAM_UNAVAILABLE" : "INTERNAL_ERROR",
+    message,
+    failureDetails(status, response),
+  );
+}
+
+// Keep timing and outage logs on the same operation label. Query strings,
+// location arguments and paid task receipts belong to the request only.
+export function dataforseoOperation(path: string): string {
+  return path.split("?")[0].replace(/\/(task_get|locations)\/.*/, "/$1");
+}
+
+export function warnIfUpstreamTaskFailed(
+  status: number | undefined,
+  path: string,
+) {
+  if (!isUpstreamFailureStatus(status)) return false;
+  console.warn("dataforseo.upstream-task-failed", {
+    event: "dataforseo.upstream-task-failed",
+    path: dataforseoOperation(path),
+    status,
+  });
+  return true;
+}
+
+// A failed response has no task path. Use the operation from the request.
+export function warnIfUpstreamResponseFailed(
+  response: DataforseoResponseLike<DataforseoTaskLike> | null,
+  operation: string,
+): void {
+  if (!isUpstreamFailureStatus(response?.status_code)) return;
+  console.warn("dataforseo.upstream-response-failed", {
+    event: "dataforseo.upstream-response-failed",
+    path: operation,
+    status: response?.status_code,
+  });
 }
 
 /** Task lifecycle codes meaning "not done yet": Task Created / Task Handed /
@@ -151,6 +293,8 @@ type AssertOkOptions = {
  * returns that (SDK-typed) task. The single status / billing ladder shared by
  * every endpoint:
  *  - access / balance failure -> classified AppError
+ *  - DataForSEO's own backend erring, on the response or the task ->
+ *    UPSTREAM_UNAVAILABLE
  *  - charged-but-failed task (cost present) -> DataforseoChargedTaskError
  */
 export function assertOk<T extends DataforseoTaskLike>(
@@ -168,15 +312,23 @@ export function assertOk<T extends DataforseoTaskLike>(
 
   if (response.status_code !== 20000) {
     const message = response.status_message || "DataForSEO request failed";
-    throw (
-      classify?.(response.status_code, message, classifyPath ?? "") ??
-      new AppError("INTERNAL_ERROR", message)
+    const classified = classify?.(
+      response.status_code,
+      message,
+      classifyPath ?? "",
     );
+    if (classified)
+      throw withReportedCharge(classified, dataforseoChargeUsd(response));
+    throw failedResponseError(response, message);
   }
 
   const task = response.tasks?.[0];
   if (!task) {
-    throw new AppError("INTERNAL_ERROR", "DataForSEO response missing task");
+    throw new AppError(
+      "INTERNAL_ERROR",
+      "DataForSEO response missing task",
+      failureDetails(response.status_code, response),
+    );
   }
 
   if (task.status_code !== (okTaskStatusCode ?? 20000)) {
@@ -185,18 +337,29 @@ export function assertOk<T extends DataforseoTaskLike>(
     const message = task.status_message || "DataForSEO task failed";
     const path = classifyPath ?? (task.path ? `/${task.path.join("/")}` : "");
     const classified = classify?.(task.status_code, message, path);
-    if (classified) throw classified;
+    if (classified)
+      throw withReportedCharge(classified, dataforseoChargeUsd(response));
 
     const detailedMessage = describeInvalidField(message, task);
+    // Non-reportable outages still count toward the provider's failure rate.
+    // Free-form messages can echo the customer's search.
+    const isUpstreamFailure = warnIfUpstreamTaskFailed(task.status_code, path);
+    const code: ErrorCode = isUpstreamFailure
+      ? "UPSTREAM_UNAVAILABLE"
+      : "INTERNAL_ERROR";
+
+    const details = failureDetails(task.status_code, response);
     const billing = tryBuildTaskBilling(task);
     if (billing)
       throw new DataforseoChargedTaskError(
         detailedMessage,
         billing,
         INVALID_FIELD_MESSAGE_RE.test(message),
+        code,
+        details,
       );
 
-    throw new AppError("INTERNAL_ERROR", detailedMessage);
+    throw new AppError(code, detailedMessage, details);
   }
 
   return task;

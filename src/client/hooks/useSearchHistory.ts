@@ -1,13 +1,7 @@
 import { z } from "zod";
 import { useLocalHistoryStore } from "@/client/hooks/useLocalHistoryStore";
 import { jsonCodec } from "@/shared/json";
-
-interface SearchHistoryItem {
-  keyword: string;
-  locationCode: number;
-  locationName: string;
-  timestamp: number;
-}
+import { keywordsSearchSchema } from "@/types/schemas/keywords";
 
 const MAX_HISTORY = 20;
 
@@ -15,18 +9,23 @@ const searchHistoryItemSchema = z.object({
   keyword: z.string(),
   locationCode: z.number(),
   locationName: z.string(),
+  localLocationName: z.string().optional(),
+  kLimit: keywordsSearchSchema.shape.kLimit,
+  mode: keywordsSearchSchema.shape.mode,
+  cs: z.boolean().optional(),
+  grp: z.boolean().optional(),
   timestamp: z.number(),
 });
+
+type SearchHistoryItem = z.infer<typeof searchHistoryItemSchema>;
+export type SearchHistoryInput = Omit<SearchHistoryItem, "timestamp">;
 
 const searchHistorySchema = z.array(searchHistoryItemSchema);
 const searchHistoryCodec = jsonCodec(searchHistorySchema);
 
 export function useSearchHistory(projectId: string) {
   const { history, isLoaded, addItem, removeItem, clearItems } =
-    useLocalHistoryStore<
-      SearchHistoryItem,
-      Omit<SearchHistoryItem, "timestamp">
-    >({
+    useLocalHistoryStore<SearchHistoryItem, SearchHistoryInput>({
       storageKey: `search-history:${projectId}`,
       maxItems: MAX_HISTORY,
       parse: (raw) => {
@@ -35,7 +34,8 @@ export function useSearchHistory(projectId: string) {
       },
       isSameItem: (existing, next) =>
         existing.keyword === next.keyword &&
-        existing.locationCode === next.locationCode,
+        existing.locationCode === next.locationCode &&
+        existing.localLocationName === next.localLocationName,
       createItem: (item) => ({
         ...item,
         timestamp: Date.now(),
@@ -46,8 +46,7 @@ export function useSearchHistory(projectId: string) {
   return {
     history,
     isLoaded,
-    addSearch: (keyword: string, locationCode: number, locationName: string) =>
-      addItem({ keyword, locationCode, locationName }),
+    addSearch: addItem,
     clearHistory: clearItems,
     removeHistoryItem: removeItem,
   };

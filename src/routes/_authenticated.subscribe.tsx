@@ -1,37 +1,59 @@
-import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useCustomer } from "autumn-js/react";
+import { useQuery } from "@tanstack/react-query";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { ArrowRight, Settings, User } from "lucide-react";
-import { ThemePreferenceMenuItems } from "@/client/components/ThemePreferenceMenuItems";
+import { CaretLeftIcon } from "@phosphor-icons/react";
+import { toast } from "sonner";
+import { StatusScreen } from "@/client/components/StatusScreen";
+import { Wordmark } from "@/client/components/Wordmark";
+import {
+  billingAccountQueryOptions,
+  prefetchBillingAccount,
+} from "@/client/features/billing/billingAccountQuery";
+import {
+  openUpgradeCheckout,
+  prefetchUpgradeCheckout,
+} from "@/client/features/billing/checkout";
+import { AnnualPlanDialog } from "@/client/features/billing/AnnualPlanDialog";
+import { PlanChangeAction } from "@/client/features/billing/PlanChange";
+import { UpgradePlanDialog } from "@/client/features/billing/UpgradePlanDialog";
+import { PlanPageAccountMenu } from "@/client/features/billing/PlanPageAccountMenu";
+import { PlanOfferCard } from "@/client/features/billing/PlanOfferCard";
+import {
+  TIERS,
+  isTier,
+  type Tier,
+} from "@/client/features/billing/subscribe-tiers";
 import { captureClientEvent } from "@/client/lib/posthog";
-import { signOutAndRedirect, useSession } from "@/lib/auth-client";
-import { isHostedClientAuthMode } from "@/lib/auth-mode";
+import { useSession } from "@/lib/auth-client";
 import { getStandardErrorMessage } from "@/client/lib/error-messages";
 import { getSubscribeRouteState } from "@/client/features/billing/route-state";
-import { getCustomerPlanStatus } from "@/client/features/billing/plan-detection";
 import { normalizeAuthRedirect } from "@/lib/auth-redirect";
-import {
-  AUTUMN_MANAGED_ACCESS_FEATURE_ID,
-  AUTUMN_PAID_PLAN_ID,
-} from "@/shared/billing";
-
-const SUPPORT_EMAIL = "ben@openseo.so";
-
-const PLAN_FEATURES = [
-  "Keyword research, backlinks, rank tracking, and site audits",
-  "MCP server and agent skills for Claude, Cursor, and ChatGPT",
-  "Google Search Console Integration",
-  "Includes $10.00 of Usage Credits each month",
-];
+import { useCanManageBilling } from "@/client/features/team/organizationQueries";
+import { SUPPORT_EMAIL } from "@/client/lib/support";
+import { Btn, Seg } from "@/client/components/optic";
+import { LoadError } from "@/client/features/settings/optic/layout";
+import { pageHead } from "@/client/lib/pageHead";
+import { isMonthlyPlan } from "@/shared/billing";
 
 // How long the post-checkout "finalizing" screen polls Autumn before giving
-// up and letting the user through anyway.
+// up and letting the user through anyway, and how often it polls.
 const FINALIZING_TIMEOUT_MS = 30_000;
+const FINALIZING_POLL_MS = 1000;
 
 export const Route = createFileRoute("/_authenticated/subscribe")({
+  head: () => pageHead("Choose a plan"),
+  // The loader fills the module-scoped query client, so keep it out of server
+  // requests: one worker isolate must not cache another account's billing.
+  ssr: false,
   validateSearch: (
     search: Record<string, unknown>,
-  ): { upgrade?: true; redirect?: string; checkout?: "success" } => ({
+  ): {
+    upgrade?: true;
+    redirect?: string;
+    checkout?: "success";
+    plan?: Tier;
+    billing?: "yearly";
+  } => ({
     upgrade:
       search.upgrade === true || search.upgrade === "true" ? true : undefined,
     redirect:
@@ -39,61 +61,105 @@ export const Route = createFileRoute("/_authenticated/subscribe")({
         ? normalizeAuthRedirect(search.redirect)
         : undefined,
     checkout: search.checkout === "success" ? "success" : undefined,
+    plan: isTier(search.plan) ? search.plan : undefined,
+    billing: search.billing === "yearly" ? "yearly" : undefined,
   }),
+  loaderDeps: ({ search: { upgrade, checkout, plan, billing } }) => ({
+    upgrade,
+    checkout,
+    plan,
+    billing,
+  }),
+  // Start the billing read alongside the session check, not after it. Upgrade
+  // links outside Billing land here with ?upgrade=true, and hovering one
+  // preloads this route, so the checkout link starts before the click.
+  loader: ({ deps }) => {
+    prefetchBillingAccount();
+    if (deps.upgrade && deps.checkout !== "success") {
+      prefetchUpgradeCheckout(
+        checkoutPlanId(deps.plan ?? "base", deps.billing === "yearly"),
+      );
+    }
+  },
   component: SubscribePage,
 });
 
+function checkoutPlanId(tier: Tier, yearly: boolean) {
+  return yearly ? TIERS[tier].annual.planId : TIERS[tier].offer.planId;
+}
+
+/**
+ * The first name to greet with. Email sign-ups store the address's local part
+ * as the name, which reads as a username in a greeting, so greet by name only
+ * when one was given.
+ */
+function greetingName(user?: { name?: string | null; email?: string | null }) {
+  const name = user?.name?.trim() ?? "";
+  if (!name || name === user?.email?.split("@")[0]) return "";
+  return name.split(" ")[0];
+}
+
 function SubscribePage() {
   const navigate = useNavigate();
-  const { upgrade: isUpgradeFlow, redirect, checkout } = Route.useSearch();
+  const {
+    upgrade: isUpgradeFlow,
+    redirect,
+    checkout,
+    plan: requestedPlan,
+    billing,
+  } = Route.useSearch();
   const { data: session } = useSession();
-  const [isAttaching, setIsAttaching] = useState(false);
+  // The plan whose checkout is opening, so only its button spins.
+  const [attachingPlan, setAttachingPlan] = useState<Tier | null>(null);
+  // The pricing page's Yearly switch carries over with ?billing=yearly.
+  const [yearly, setYearly] = useState(billing === "yearly");
+  // The plan whose yearly-switch dialog is open, for a subscriber who picks
+  // a yearly plan, and the plan whose upgrade dialog is open.
+  const [annualPlan, setAnnualPlan] = useState<Tier | null>(null);
+  const [upgradeTier, setUpgradeTier] = useState<Tier | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [finalizingTimedOut, setFinalizingTimedOut] = useState(false);
   const checkoutCompleted = checkout === "success";
 
-  const hasSession = Boolean(session?.user?.id);
-  const customerQuery = useCustomer({
-    queryOptions: {
-      enabled: hasSession,
-    },
+  const accountQuery = useQuery({
+    ...billingAccountQueryOptions(),
+    // Autumn can lag Stripe by a few seconds after checkout; poll until the
+    // subscription shows up so the just-paid user isn't shown the paywall
+    // again. An interval never cancels a read in flight, unlike refetch().
+    refetchInterval: (query) =>
+      checkoutCompleted &&
+      !finalizingTimedOut &&
+      query.state.data?.planStatus !== "paid"
+        ? FINALIZING_POLL_MS
+        : false,
   });
+  const account = accountQuery.data;
+  const paidPlanId = account?.paidPlanId ?? null;
+  const paidPlanName = account?.paidPlanName ?? null;
 
-  // Read managed access from the already-loaded Autumn customer (local, no API
-  // call) instead of a separate server round-trip. Self-hosted has no Autumn
-  // customer, so mirror the server's "always granted" behavior there.
-  const hasManagedAccess = isHostedClientAuthMode()
-    ? customerQuery.check({ featureId: AUTUMN_MANAGED_ACCESS_FEATURE_ID })
-        .allowed
-    : true;
+  // Checkout is owner-only; other members hitting the paywall are pointed at
+  // their organization owner instead of a Subscribe button that would 403.
+  const canManageBilling = useCanManageBilling();
 
-  const planStatus = getCustomerPlanStatus(customerQuery.data);
   const subscribeRouteState = getSubscribeRouteState({
-    hasSession,
-    isCustomerLoading: customerQuery.isLoading,
-    isCustomerError: customerQuery.isError,
-    hasManagedAccess,
-    planStatus,
+    isCustomerLoading: accountQuery.isPending,
+    isCustomerError: accountQuery.isError,
+    hasCustomerData: account !== undefined,
+    hasManagedAccess: account?.hasManagedAccess ?? false,
+    planStatus: account?.planStatus ?? "free",
     isUpgradeFlow: isUpgradeFlow === true,
+    isPlanChange:
+      isMonthlyPlan(paidPlanId) &&
+      (isUpgradeFlow === true || requestedPlan !== undefined),
     checkoutCompleted,
     finalizingTimedOut,
   });
-
-  // Autumn can lag Stripe by a few seconds after checkout; poll until the
-  // subscription shows up so the just-paid user isn't shown the paywall again.
-  const isFinalizing = subscribeRouteState === "finalizing";
-  const { refetch: refetchCustomer } = customerQuery;
-  useEffect(() => {
-    if (!isFinalizing) return;
-    const interval = setInterval(() => {
-      void refetchCustomer();
-    }, 2000);
-    return () => clearInterval(interval);
-  }, [refetchCustomer, isFinalizing]);
+  const isChangingPlan = subscribeRouteState === "changePlan";
+  const highlightedPlan = requestedPlan ?? (isChangingPlan ? null : "base");
 
   // Armed once on landing with checkout=success (not on the finalizing state,
-  // which a transient poll error can leave and re-enter) so the deadline is a
-  // hard bound from arrival.
+  // which a refetch with no cached data can leave for "loading" and re-enter)
+  // so the deadline is a hard bound from arrival.
   useEffect(() => {
     if (!checkoutCompleted || finalizingTimedOut) return;
     const timeout = setTimeout(
@@ -107,10 +173,36 @@ function SubscribePage() {
     if (subscribeRouteState === "redirectToApp") {
       if (checkoutCompleted) {
         captureClientEvent("billing:checkout_success");
+      } else if (requestedPlan && paidPlanId) {
+        // A paying customer whose plan changes through support (yearly, or
+        // granted by hand) followed a pricing-page plan link; say so
+        // instead of a silent redirect.
+        const wanted = TIERS[requestedPlan].offer;
+        toast.info(
+          paidPlanId === wanted.planId
+            ? `You're already on the ${wanted.name}`
+            : `You're on the ${paidPlanName}`,
+          {
+            id: "subscribe-plan-switch",
+            description:
+              paidPlanId === wanted.planId
+                ? undefined
+                : `To switch to the ${wanted.name}, email ${SUPPORT_EMAIL}.`,
+            duration: 10_000,
+          },
+        );
       }
       void navigate({ href: redirect ?? "/", replace: true });
     }
-  }, [checkoutCompleted, navigate, redirect, subscribeRouteState]);
+  }, [
+    checkoutCompleted,
+    navigate,
+    paidPlanId,
+    paidPlanName,
+    redirect,
+    requestedPlan,
+    subscribeRouteState,
+  ]);
 
   useEffect(() => {
     if (subscribeRouteState === "showPaywall" && !isUpgradeFlow) {
@@ -122,80 +214,51 @@ function SubscribePage() {
     subscribeRouteState === "loading" ||
     subscribeRouteState === "redirectToApp"
   ) {
-    return null;
+    return <StatusScreen pending />;
   }
 
   if (subscribeRouteState === "finalizing") {
     return (
-      <div className="w-full max-w-xs space-y-4 text-center">
-        <img
-          src="/transparent-logo.png"
-          alt="OpenSEO"
-          className="mx-auto size-10 rounded-lg"
-        />
-        <h1 className="text-xl font-semibold">
-          Finalizing your subscription&hellip;
-        </h1>
-        <span className="loading loading-spinner loading-md" />
-        <p className="text-sm text-base-content/60">
-          This usually takes a few seconds.
-        </p>
-        <p className="text-xs text-base-content/50">
-          Taking longer?{" "}
-          <a className="link" href={`mailto:${SUPPORT_EMAIL}`}>
-            Email {SUPPORT_EMAIL}
-          </a>
-          .
-        </p>
-      </div>
+      <StatusScreen
+        logo
+        size="sm"
+        title="Finalizing your subscription…"
+        pending
+        description="This usually takes a few seconds."
+        footer={
+          <>
+            Taking longer?{" "}
+            <a
+              className="underline underline-offset-2 hover:text-foreground"
+              href={`mailto:${SUPPORT_EMAIL}`}
+            >
+              Email {SUPPORT_EMAIL}
+            </a>
+            .
+          </>
+        }
+      />
     );
   }
 
   if (subscribeRouteState === "error") {
     return (
-      <div className="w-full max-w-xs space-y-4">
-        <div className="text-center space-y-3">
-          <img
-            src="/transparent-logo.png"
-            alt="OpenSEO"
-            className="mx-auto size-10 rounded-lg"
-          />
-          <h1 className="text-xl font-semibold">Billing unavailable</h1>
-        </div>
-
-        <p className="text-sm text-center text-base-content/70">
-          {getStandardErrorMessage(
-            customerQuery.error,
-            "We couldn't verify your billing status right now. Please try again.",
-          )}
-        </p>
-
-        <button
-          type="button"
-          className="btn btn-soft w-full"
-          onClick={() => {
-            void customerQuery.refetch();
-          }}
-        >
-          Try again
-        </button>
-      </div>
+      <StatusScreen logo title="Billing unavailable" size="sm">
+        <LoadError
+          fallback="We couldn't verify your billing status right now. Please try again."
+          onRetry={() => void accountQuery.refetch()}
+          retrying={accountQuery.isFetching}
+        />
+      </StatusScreen>
     );
   }
 
-  async function handleSubscribe() {
+  async function handleSubscribe(tier: Tier) {
     setError(null);
-    setIsAttaching(true);
+    setAttachingPlan(tier);
 
     try {
-      captureClientEvent("billing:checkout_start");
-      const successUrl = new URL(window.location.href);
-      successUrl.searchParams.set("checkout", "success");
-      await customerQuery.attach({
-        planId: AUTUMN_PAID_PLAN_ID,
-        redirectMode: "always",
-        successUrl: successUrl.toString(),
-      });
+      await openUpgradeCheckout(checkoutPlanId(tier, yearly));
     } catch (err) {
       setError(
         getStandardErrorMessage(
@@ -203,154 +266,166 @@ function SubscribePage() {
           "We couldn't start the checkout. Please try again.",
         ),
       );
-      setIsAttaching(false);
+      setAttachingPlan(null);
     }
   }
 
-  const firstName = session?.user?.name?.split(" ")[0] || "";
+  function openAnnualDialog(tier: Tier) {
+    setAnnualPlan(tier);
+    captureClientEvent("billing:annual_plan_interest", {
+      planId: TIERS[tier].offer.planId,
+    });
+  }
+
+  const firstName = greetingName(session?.user);
 
   return (
-    <div className="w-full max-w-sm space-y-6">
-      <SubscribePageAccountMenu email={session?.user?.email} />
-
-      <div className="text-center space-y-3">
-        <img
-          src="/transparent-logo.png"
-          alt="OpenSEO"
-          className="mx-auto size-10 rounded-lg"
-        />
-        <h1 className="text-xl font-semibold">
-          {isUpgradeFlow
-            ? "Upgrade your plan"
-            : firstName
-              ? `Welcome to OpenSEO, ${firstName}!`
-              : "Welcome to OpenSEO!"}
-        </h1>
-        <p className="text-sm text-base-content/60">
-          SEO on your terms. All your SEO tools in one place at a fair price.
-        </p>
-      </div>
-
-      <div className="rounded-lg border border-base-300 p-5 space-y-4">
-        <div className="flex items-baseline justify-between gap-4">
-          <span className="font-semibold">Base Plan</span>
-          <span className="text-lg font-semibold tabular-nums">$10/month</span>
-        </div>
-
-        <ul className="space-y-2">
-          {PLAN_FEATURES.map((item) => (
-            <li
-              key={item}
-              className="flex gap-2.5 text-sm text-base-content/70"
-            >
-              <span className="text-base-content/40 mt-[2px] shrink-0">
-                &mdash;
-              </span>
-              {item}
-            </li>
-          ))}
-          {/* Sub-bullet of the Usage Credits line above. */}
-          <li className="-mt-1 pl-6 text-xs">
-            <a
-              className="text-base-content/60 underline decoration-base-content/40 decoration-dotted underline-offset-4 transition-colors hover:text-base-content"
-              href="https://openseo.so/pricing"
-              target="_blank"
-              rel="noreferrer"
-              onClick={() =>
-                captureClientEvent("billing:pricing_estimator_click")
-              }
-            >
-              How far do usage credits go?{" "}
-              <span aria-hidden="true">&#8599;</span>
-            </a>
-          </li>
-        </ul>
-
-        {error ? <p className="text-sm text-error">{error}</p> : null}
-
-        <button
-          className="btn btn-soft w-full"
-          disabled={isAttaching}
-          onClick={() => void handleSubscribe()}
-        >
-          {isAttaching ? "Redirecting..." : "Subscribe"}
-        </button>
-
-        <p className="text-center text-xs text-base-content/50">
-          <span
-            className="tooltip before:max-w-60 before:whitespace-normal"
-            data-tip={`Not for you yet? Email ${SUPPORT_EMAIL} within 30 days of your charge and we'll refund your subscription.`}
-          >
-            <span className="cursor-help underline decoration-dotted">
-              30-day money-back guarantee
-            </span>
-          </span>
-          . Cancel anytime. Powered by Stripe.
-        </p>
-      </div>
-
-      <div className="text-center space-y-2">
-        <p className="text-sm text-base-content/60">
-          Questions? Email {SUPPORT_EMAIL}.
-        </p>
-        {isUpgradeFlow ? (
-          <button
-            type="button"
-            className="inline-flex cursor-pointer items-center gap-1.5 text-sm font-medium text-base-content/70 hover:text-base-content transition-colors"
+    // The top padding clears the pinned Back to app and account buttons.
+    <div className="w-full max-w-5xl space-y-8 pt-12 pb-4">
+      {/* Pinned like the account menu across from it, at the same height. */}
+      {isUpgradeFlow ? (
+        <div className="o-plan-back">
+          <Btn
+            variant="quiet"
+            icon={<CaretLeftIcon aria-hidden />}
             onClick={() => void navigate({ to: "/", replace: true })}
           >
-            <ArrowRight className="size-3.5 rotate-180" />
             Back to app
-          </button>
-        ) : null}
+          </Btn>
+        </div>
+      ) : null}
+      <PlanPageAccountMenu email={session?.user?.email} />
+
+      <div className="flex flex-col items-center gap-6">
+        <div className="o-plan-head">
+          <Wordmark className="o-auth-logo" />
+          <h1>
+            {isChangingPlan
+              ? "Change your plan"
+              : isUpgradeFlow
+                ? "Upgrade your plan"
+                : firstName
+                  ? `Welcome to OpenSEO, ${firstName}!`
+                  : "Welcome to OpenSEO!"}
+          </h1>
+          <p>
+            SEO on your terms. All your SEO tools in one place at a fair price.
+          </p>
+        </div>
+
+        <Seg
+          label="Billing period"
+          value={yearly ? "yearly" : "monthly"}
+          onChange={(period) => setYearly(period === "yearly")}
+          options={[
+            { value: "monthly", label: "Monthly" },
+            {
+              value: "yearly",
+              label: (
+                <span className="o-plan-period">
+                  Yearly
+                  <span className="o-ws-tag o-ws-tag-accent">
+                    2 months free
+                  </span>
+                </span>
+              ),
+            },
+          ]}
+        />
       </div>
-    </div>
-  );
-}
 
-function SubscribePageAccountMenu({ email }: { email: string | undefined }) {
-  if (!email) return null;
-
-  const handleSignOut = () => signOutAndRedirect();
-
-  return (
-    <div className="fixed top-4 right-4">
-      <div className="dropdown dropdown-end">
-        <button
-          type="button"
-          tabIndex={0}
-          className="btn btn-ghost btn-circle"
-          aria-label="Open account menu"
-        >
-          <User className="h-5 w-5" />
-        </button>
-        <ul
-          tabIndex={0}
-          className="dropdown-content z-20 menu mt-3 min-w-56 rounded-box border border-base-300 bg-base-100 p-2 shadow-lg"
-        >
-          <li className="menu-title max-w-full">
-            <span className="truncate text-base-content" data-ph-mask>
-              {email}
-            </span>
-          </li>
-          <li>
-            <Link to="/settings" className="flex items-center gap-2">
-              <Settings className="h-4 w-4" />
-              Settings
-            </Link>
-          </li>
-          <ThemePreferenceMenuItems />
-          <li>
-            <button
-              type="button"
-              className="text-error"
-              onClick={handleSignOut}
-            >
-              Sign out
-            </button>
-          </li>
-        </ul>
+      <div className="grid gap-4 md:grid-cols-3">
+        {Object.keys(TIERS)
+          .filter(isTier)
+          .map((tier) => {
+            const { offer, annual, description, features } = TIERS[tier];
+            return (
+              <PlanOfferCard
+                key={tier}
+                offer={offer}
+                description={description}
+                priceUsd={yearly ? annual.priceUsd : offer.priceUsd}
+                period={yearly ? "year" : "month"}
+                features={features}
+                highlighted={tier === highlightedPlan}
+              >
+                {!canManageBilling ? null : isChangingPlan ? (
+                  <PlanChangeAction
+                    offer={offer}
+                    currentPlanId={paidPlanId}
+                    highlighted={tier === highlightedPlan}
+                    yearly={yearly}
+                    onUpgrade={() => setUpgradeTier(tier)}
+                    onSwitchToYearly={() => openAnnualDialog(tier)}
+                  />
+                ) : (
+                  <Btn
+                    size="lg"
+                    className="w-full"
+                    variant={tier === highlightedPlan ? "primary" : "secondary"}
+                    pending={attachingPlan === tier}
+                    // One checkout at a time: a second one would replace the first.
+                    disabled={attachingPlan !== null}
+                    onClick={() => void handleSubscribe(tier)}
+                  >
+                    {attachingPlan === tier ? "Redirecting..." : "Subscribe"}
+                  </Btn>
+                )}
+              </PlanOfferCard>
+            );
+          })}
       </div>
+
+      {error || !canManageBilling ? (
+        <div className="mx-auto max-w-md space-y-2 text-center">
+          {error ? (
+            <p role="alert" className="o-auth-error">
+              {error}
+            </p>
+          ) : null}
+          {canManageBilling ? null : (
+            <p className="o-auth-text">
+              {isChangingPlan
+                ? "Only the organization owner can change the plan. Ask them if you need a bigger one."
+                : "Only the organization owner can subscribe. Ask them to upgrade this organization."}
+            </p>
+          )}
+        </div>
+      ) : null}
+
+      <p className="o-plan-foot flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
+        <a
+          href="https://openseo.so/pricing"
+          target="_blank"
+          rel="noreferrer"
+          onClick={() => captureClientEvent("billing:pricing_estimator_click")}
+        >
+          How far do usage credits go? <span aria-hidden="true">&#8599;</span>
+        </a>
+        <span aria-hidden="true">&middot;</span>
+        <span>30-day money-back guarantee</span>
+        <span aria-hidden="true">&middot;</span>
+        <span>Cancel anytime</span>
+        <span aria-hidden="true">&middot;</span>
+        <span>
+          Questions? <a href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a>
+        </span>
+      </p>
+
+      {annualPlan ? (
+        <AnnualPlanDialog
+          onClose={() => setAnnualPlan(null)}
+          planName={TIERS[annualPlan].offer.name}
+          annualPriceUsd={TIERS[annualPlan].annual.priceUsd}
+        />
+      ) : null}
+
+      {isChangingPlan && upgradeTier ? (
+        <UpgradePlanDialog
+          onClose={() => setUpgradeTier(null)}
+          offer={TIERS[upgradeTier].offer}
+        />
+      ) : null}
     </div>
   );
 }

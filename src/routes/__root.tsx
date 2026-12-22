@@ -2,31 +2,44 @@
 import {
   ClientOnly,
   HeadContent,
+  Link,
   Outlet,
   Scripts,
+  ScriptOnce,
   createRootRoute,
 } from "@tanstack/react-router";
 import { TanStackRouterDevtoolsPanel } from "@tanstack/react-router-devtools";
 import { TanStackDevtools } from "@tanstack/react-devtools";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { AutumnProvider } from "autumn-js/react";
+import { IconContext } from "@phosphor-icons/react";
 import * as React from "react";
 import { DefaultCatchBoundary } from "@/client/components/DefaultCatchBoundary";
+import { captureGoogleLinkError } from "@/client/features/integrations/googleLinkError";
 import { ExportToSheetsModal } from "@/client/components/table/ExportToSheetsModal";
 import { themePreferenceInitScript } from "@/client/lib/theme";
-import {
-  identifyAnalyticsUser,
-  resetAnalyticsUser,
-  startAnalyticsCapture,
-  stopAnalyticsCapture,
-} from "@/client/lib/posthog";
-import { NotFound } from "@/client/components/NotFound";
+import { runtimeAuthModeScript } from "@/lib/auth-mode";
+import { btnClass } from "@/client/components/optic";
+import { AuthPageCard, AuthPageShell } from "@/client/features/auth/AuthPage";
+import { cn } from "cn";
+import { PrivacyBootstrap } from "@/client/components/PrivacyChoices";
+import { TooltipProvider } from "@/client/components/ui/tooltip";
 import appCss from "@/client/styles/app.css?url";
-import { useSession } from "@/lib/auth-client";
-import { isHostedClientAuthMode } from "@/lib/auth-mode";
 import { Toaster } from "sonner";
 import { queryClient } from "@/client/tanstack-db";
-import { getActiveOrganizationId } from "@/lib/auth-session";
+
+// Capture Google link error params before the router starts — a route loader
+// redirect would otherwise replace the URL and lose them. See googleLinkError.ts.
+captureGoogleLinkError();
+
+// Zod speeds up object parsing with `new Function`, after probing once whether
+// the page allows it. A Content-Security-Policy without 'unsafe-eval' refuses
+// the probe and reports it on every page load, so the browser is told not to
+// try. Zod reads this global when it loads, which is before any app module
+// could call `z.config`.
+//
+// The three inline scripts below go through ScriptOnce, which gives each the
+// response's Content-Security-Policy nonce (router.tsx).
+const zodJitlessScript = "globalThis.__zod_globalConfig={jitless:true}";
 
 export const Route = createRootRoute({
   head: () => ({
@@ -61,6 +74,17 @@ export const Route = createRootRoute({
     ],
     links: [
       { rel: "stylesheet", href: appCss },
+      // The app's font. The page body renders on the client, so without this
+      // the browser only asks for the font once text is on screen, paints the
+      // fallback first and then rewraps every line when it swaps (a layout
+      // shift on each first visit). Latin only; latin-ext stays on demand.
+      {
+        rel: "preload",
+        as: "font",
+        type: "font/woff2",
+        href: "/fonts/instrument-sans-latin.woff2",
+        crossOrigin: "anonymous",
+      },
       {
         rel: "apple-touch-icon",
         sizes: "180x180",
@@ -85,40 +109,34 @@ export const Route = createRootRoute({
   }),
   component: AppLayout,
   errorComponent: DefaultCatchBoundary,
-  notFoundComponent: () => <NotFound />,
+  notFoundComponent: RootNotFound,
   shellComponent: RootDocument,
 });
 
-function AppLayout() {
-  return <Outlet />;
+// An address no route matches (even one under /p/…) renders here, outside the
+// app shell, so it gets the frame of the other pages outside the app.
+// NotFound is for something missing inside a page that has the shell.
+function RootNotFound() {
+  return (
+    <AuthPageShell>
+      <AuthPageCard
+        title="404"
+        helperText="The page you are looking for does not exist."
+      >
+        <Link to="/" className={cn(btnClass("secondary", "lg"), "w-full")}>
+          Home
+        </Link>
+      </AuthPageCard>
+    </AuthPageShell>
+  );
 }
 
-function PostHogBootstrap() {
-  const isHostedMode = isHostedClientAuthMode();
-  const { data: session, isPending: isSessionPending } = useSession();
-  const userId = session?.user?.id ?? null;
-  const optedOut = session?.user?.analyticsOptedOut === true;
-  const organizationId = getActiveOrganizationId(session);
-  const previousUserIdRef = React.useRef<string | null>(null);
+// Bold weight everywhere. Icons without a size of their own render at 24px,
+// not Phosphor's 1em.
+const ICON_DEFAULTS = { size: 24, weight: "bold" } as const;
 
-  React.useEffect(() => {
-    if (!isHostedMode || isSessionPending) {
-      return;
-    }
-
-    if (userId && !optedOut) {
-      startAnalyticsCapture();
-      identifyAnalyticsUser({ userId, organizationId });
-      previousUserIdRef.current = userId;
-    } else if (userId && optedOut) {
-      stopAnalyticsCapture();
-    } else if (previousUserIdRef.current) {
-      previousUserIdRef.current = null;
-      resetAnalyticsUser();
-    }
-  }, [isHostedMode, isSessionPending, optedOut, organizationId, userId]);
-
-  return null;
+function AppLayout() {
+  return <Outlet />;
 }
 
 function RootDocument({ children }: { children: React.ReactNode }) {
@@ -128,22 +146,17 @@ function RootDocument({ children }: { children: React.ReactNode }) {
   return (
     <html suppressHydrationWarning translate="no">
       <head>
-        <script
-          dangerouslySetInnerHTML={{ __html: themePreferenceInitScript }}
-        />
+        <ScriptOnce>{themePreferenceInitScript}</ScriptOnce>
+        <ScriptOnce>{runtimeAuthModeScript()}</ScriptOnce>
+        <ScriptOnce>{zodJitlessScript}</ScriptOnce>
         <HeadContent />
       </head>
       <body>
         <ClientOnly>
-          {/* Keep this the ONLY AutumnProvider. Each provider creates its own
-              customer cache (autumn-js bundles a private react-query, so it
-              never shares the app QueryClient), and every extra provider mount
-              pays its own ~1s getOrCreateCustomer round trip. It only provides
-              context — nothing fetches until a useCustomer consumer mounts. */}
-          <AutumnProvider>
-            <QueryClientProvider client={queryClient}>
-              <>
-                <PostHogBootstrap />
+          <QueryClientProvider client={queryClient}>
+            <IconContext.Provider value={ICON_DEFAULTS}>
+              <TooltipProvider>
+                <PrivacyBootstrap />
                 {children}
                 <ExportToSheetsModal />
                 <Toaster
@@ -163,9 +176,9 @@ function RootDocument({ children }: { children: React.ReactNode }) {
                     ]}
                   />
                 ) : null}
-              </>
-            </QueryClientProvider>
-          </AutumnProvider>
+              </TooltipProvider>
+            </IconContext.Provider>
+          </QueryClientProvider>
         </ClientOnly>
         <Scripts />
       </body>

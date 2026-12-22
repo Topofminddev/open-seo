@@ -1,63 +1,96 @@
-import {
-  type CreditFeature,
-  mapDataforseoPathToCreditFeature,
-} from "@/shared/billing-credit-features";
-import {
-  assertUsageCreditsAvailable,
-  getOrCreateOrganizationCustomer,
-  trackUsageCreditSpend,
-} from "@/server/billing/subscription";
+import type { CreditFeature } from "@/shared/billing-credit-features";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
-// Type-only namespace import: erased at compile, so the section modules (and
-// the SDK they pull in) still only load through loadDataforseoSections below.
-import type * as sections from "@/server/lib/dataforseo/sections";
 import {
-  DataforseoChargedTaskError,
-  type DataforseoApiCallCost,
-  type DataforseoApiResponse,
-} from "@/server/lib/dataforseo/envelope";
-import { isHostedServerAuthMode } from "@/server/lib/runtime-env";
-import { AppError } from "@/server/lib/errors";
-
-export { mapDataforseoPathToCreditFeature };
-
-/** The section-fetcher barrel (sections.ts), as a type for `meter` pickers. */
-export type DataforseoSections = typeof sections;
-
-let sectionsPromise: Promise<DataforseoSections> | undefined;
-
-/** Single lazy boundary for the DataForSEO subtree: the section fetchers and
- * the ~3 MB dataforseo-client SDK they statically import stay out of the
- * eager isolate startup graph and load once, on the first API call. */
-export function loadDataforseoSections(): Promise<DataforseoSections> {
-  return (sectionsPromise ??= import("@/server/lib/dataforseo/sections"));
-}
+  meterProviderCalls,
+  postSearchBatch,
+  type ResearchMeter,
+  type SearchHold,
+} from "@/server/billing/search";
+import type { DataforseoApiResponse } from "@/server/lib/dataforseo/envelope";
+import { dataforseoPricing } from "@/server/lib/dataforseo/pricing";
+import {
+  fetchBusinessListingsSearch,
+  fetchMyBusinessInfo,
+  fetchQuestionsAnswers,
+  postGoogleReviewsTask,
+  postMyBusinessUpdatesTask,
+} from "@/server/lib/dataforseo/business";
+import {
+  fetchBacklinksHistory,
+  fetchBacklinksRows,
+  fetchBacklinksSummary,
+  fetchDomainPagesSummary,
+  fetchReferringDomains,
+} from "@/server/lib/dataforseo/backlinks";
+import {
+  fetchDomainRankOverview,
+  fetchKeywordIdeas,
+  fetchKeywordOverview,
+  fetchKeywordSuggestions,
+  fetchRankedKeywords,
+  fetchRelatedKeywords,
+  fetchRelevantPages,
+  fetchSerpCompetitors,
+} from "@/server/lib/dataforseo/labs";
+import {
+  fetchAdsKeywordIdeas,
+  fetchAdsSearchVolume,
+} from "@/server/lib/dataforseo/google-ads";
+import {
+  fetchLocalSerp,
+  postGoogleJobsTask,
+  postLocalRankCheckTasks,
+  postLocalSerpTasks,
+  postSerpTask,
+  type SerpTaskQuery,
+  postRankCheckTasks,
+} from "@/server/lib/dataforseo/serp";
+import { fetchLighthouseResult } from "@/server/lib/dataforseo/lighthouse";
+import { resolveGotoUrls } from "@/server/lib/dataforseo/appendix";
+import { fetchLlmResponse } from "@/server/lib/dataforseo/ai";
+import {
+  fetchAiTrackingLiveAnswer,
+  postAiTrackingTasks,
+} from "@/server/lib/dataforseo/ai-tracking";
+import { inDataforseoSlot } from "@/server/lib/dataforseo/request-slots";
 
 /**
  * Wraps a section fetcher with billing metering. Each entry on the client is
- * `meter(customer, (s) => s.fetchX, defaultFeature?)`, which returns a function
- * with the fetcher's own input type and resolves to its unwrapped `.data`. The
- * picker indirection (rather than the fetcher itself) keeps the section
- * modules behind loadDataforseoSections.
+ * `meter(customer, fetchX, dataforseoPricing.section.x, defaultFeature)`,
+ * which returns a function with the fetcher's own input type and resolves to
+ * its unwrapped `.data`.
  *
- * `defaultFeature` is the fallback credit feature; a caller can override it per
- * call by passing `creditFeature` in the input (e.g. an MCP tool attributing
- * spend to its own feature). The extra field is ignored by the fetchers, which
- * read named fields rather than spreading the input.
+ * `estimateRawUsd` is required: it is the upper bound reserved before the
+ * call, so an entry cannot be added without a price (see pricing.ts).
+ *
+ * `defaultFeature` goes on the hold: Autumn keeps the hold and its settle as
+ * separate events, so a feature set only at settle reads as "Other". Callers
+ * can override it with `creditFeature` in the input (fetchers ignore it).
  */
 function meter<I, T>(
   customer: BillingCustomerContext,
-  pick: (
-    sections: DataforseoSections,
-  ) => (input: I) => Promise<DataforseoApiResponse<T>>,
-  defaultFeature?: CreditFeature,
+  fetcher: (input: I) => Promise<DataforseoApiResponse<T>>,
+  estimateRawUsd: (input: I) => number,
+  defaultFeature: CreditFeature,
 ): (input: I & { creditFeature?: CreditFeature }) => Promise<T> {
-  return (input) =>
-    meterDataforseoCall(
-      customer,
-      async () => pick(await loadDataforseoSections())(input),
-      input.creditFeature ?? defaultFeature,
+  return async function meterDataforseoCall(input) {
+    // Leave a connection for settles. Batch calls have their own concurrency limits.
+    const [result] = await meterProviderCalls(
+      {
+        customer,
+        provider: "dataforseo",
+        creditFeature: input.creditFeature ?? defaultFeature,
+      },
+      [
+        {
+          execute: () => inDataforseoSlot(() => fetcher(input)),
+          estimatedUsd: estimateRawUsd(input),
+        },
+      ],
     );
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  };
 }
 
 export function createDataforseoClient(customer: BillingCustomerContext) {
@@ -65,64 +98,200 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
     business: {
       businessListings: meter(
         customer,
-        (s) => s.fetchBusinessListingsSearch,
+        fetchBusinessListingsSearch,
+        dataforseoPricing.business.businessListings,
         "local_seo",
       ),
       questionsAnswers: meter(
         customer,
-        (s) => s.fetchQuestionsAnswers,
+        fetchQuestionsAnswers,
+        dataforseoPricing.business.questionsAnswers,
         "local_seo",
       ),
       myBusinessInfo: meter(
         customer,
-        (s) => s.fetchMyBusinessInfo,
+        fetchMyBusinessInfo,
+        dataforseoPricing.business.myBusinessInfo,
         "local_seo",
       ),
       // task_post is where DataForSEO charges; collection runs unmetered
       // through fetchBusinessDataTaskResult (see index.ts).
       reviewsTaskPost: meter(
         customer,
-        (s) => s.postGoogleReviewsTask,
+        postGoogleReviewsTask,
+        dataforseoPricing.business.reviewsTaskPost,
         "local_seo",
       ),
       updatesTaskPost: meter(
         customer,
-        (s) => s.postMyBusinessUpdatesTask,
+        postMyBusinessUpdatesTask,
+        dataforseoPricing.business.updatesTaskPost,
         "local_seo",
       ),
     },
     backlinks: {
-      summary: meter(customer, (s) => s.fetchBacklinksSummary),
-      rows: meter(customer, (s) => s.fetchBacklinksRows),
-      referringDomains: meter(customer, (s) => s.fetchReferringDomains),
-      domainPages: meter(customer, (s) => s.fetchDomainPagesSummary),
-      history: meter(customer, (s) => s.fetchBacklinksHistory),
+      summary: meter(
+        customer,
+        fetchBacklinksSummary,
+        dataforseoPricing.backlinks.summary,
+        "backlinks",
+      ),
+      rows: meter(
+        customer,
+        fetchBacklinksRows,
+        dataforseoPricing.backlinks.rows,
+        "backlinks",
+      ),
+      referringDomains: meter(
+        customer,
+        fetchReferringDomains,
+        dataforseoPricing.backlinks.referringDomains,
+        "backlinks",
+      ),
+      domainPages: meter(
+        customer,
+        fetchDomainPagesSummary,
+        dataforseoPricing.backlinks.domainPages,
+        "backlinks",
+      ),
+      history: meter(
+        customer,
+        fetchBacklinksHistory,
+        dataforseoPricing.backlinks.history,
+        "backlinks",
+      ),
     },
     keywords: {
-      related: meter(customer, (s) => s.fetchRelatedKeywords),
-      suggestions: meter(customer, (s) => s.fetchKeywordSuggestions),
-      ideas: meter(customer, (s) => s.fetchKeywordIdeas),
+      related: meter(
+        customer,
+        fetchRelatedKeywords,
+        dataforseoPricing.keywords.related,
+        "keyword_research",
+      ),
+      suggestions: meter(
+        customer,
+        fetchKeywordSuggestions,
+        dataforseoPricing.keywords.suggestions,
+        "keyword_research",
+      ),
+      ideas: meter(
+        customer,
+        fetchKeywordIdeas,
+        dataforseoPricing.keywords.ideas,
+        "keyword_research",
+      ),
       // Google Ads endpoints for countries Labs doesn't support.
-      adsIdeas: meter(customer, (s) => s.fetchAdsKeywordIdeas),
-      adsSearchVolume: meter(customer, (s) => s.fetchAdsSearchVolume),
+      adsIdeas: meter(
+        customer,
+        fetchAdsKeywordIdeas,
+        dataforseoPricing.keywords.adsIdeas,
+        "keyword_research",
+      ),
+      adsSearchVolume: meter(
+        customer,
+        fetchAdsSearchVolume,
+        dataforseoPricing.keywords.adsSearchVolume,
+        "keyword_research",
+      ),
     },
     domain: {
-      rankOverview: meter(customer, (s) => s.fetchDomainRankOverview),
-      rankedKeywords: meter(customer, (s) => s.fetchRankedKeywords),
-      relevantPages: meter(customer, (s) => s.fetchRelevantPages),
+      rankOverview: meter(
+        customer,
+        fetchDomainRankOverview,
+        dataforseoPricing.domain.rankOverview,
+        "domain_overview",
+      ),
+      rankedKeywords: meter(
+        customer,
+        fetchRankedKeywords,
+        dataforseoPricing.domain.rankedKeywords,
+        "domain_overview",
+      ),
+      relevantPages: meter(
+        customer,
+        fetchRelevantPages,
+        dataforseoPricing.domain.relevantPages,
+        "domain_overview",
+      ),
     },
     serp: {
-      live: meter(customer, (s) => s.fetchLiveSerp),
-      rankCheck: meter(customer, (s) => s.fetchRankCheckSerp, "rank_tracking"),
+      // Posts each query's search; one credit hold covers the batch, and each
+      // query is placed and refused as its own hold would be (see
+      // meterProviderCalls). DataForSEO bills task_post, collection is free.
+      // Resolves per query, in order.
+      taskPostBatch: (
+        inputs: SerpTaskQuery[],
+        onBilled?: (costUsd: number) => void,
+      ) =>
+        meterProviderCalls(
+          {
+            customer,
+            provider: "dataforseo",
+            creditFeature: "keyword_research",
+          },
+          inputs.map((input) => ({
+            execute: () => postSerpTask(input),
+            estimatedUsd: dataforseoPricing.serp.taskPost(input),
+          })),
+          onBilled,
+        ),
+      // Posts one Google Jobs search; DataForSEO bills task_post, collection
+      // is free.
+      googleJobsTaskPost: meter(
+        customer,
+        postGoogleJobsTask,
+        dataforseoPricing.serp.googleJobsTaskPost,
+        "keyword_research",
+      ),
       // Posts up to 100 queued rank check tasks; one metered charge covers the
       // whole batch (DataForSEO bills task_post at post time, collection is
       // free).
       rankCheckTaskPost: meter(
         customer,
-        (s) => s.postRankCheckTasks,
+        postRankCheckTasks,
+        dataforseoPricing.serp.rankCheckTaskPost,
         "rank_tracking",
       ),
-      local: meter(customer, (s) => s.fetchLocalSerp, "local_seo"),
+      // Replaces a rank check's google.com/goto result URLs with the pages
+      // they lead to; billed per request of up to 100 URLs.
+      gotoUrls: meter(
+        customer,
+        resolveGotoUrls,
+        dataforseoPricing.serp.gotoUrls,
+        "rank_tracking",
+      ),
+      local: meter(
+        customer,
+        fetchLocalSerp,
+        dataforseoPricing.serp.local,
+        "local_seo",
+      ),
+      // Live Maps searches for a Local SEO check, one per grid point; one
+      // credit hold covers the batch.
+      localBatch: (inputs: Parameters<typeof fetchLocalSerp>[0][]) =>
+        meterProviderCalls(
+          { customer, provider: "dataforseo", creditFeature: "local_seo" },
+          inputs.map((input) => ({
+            execute: () => fetchLocalSerp(input),
+            estimatedUsd: dataforseoPricing.serp.local(input),
+          })),
+        ),
+      // One queued Maps task per rank grid point; one metered charge covers
+      // them all (DataForSEO bills task_post, collection is free).
+      localTaskPost: meter(
+        customer,
+        postLocalSerpTasks,
+        dataforseoPricing.serp.localTaskPost,
+        "local_seo",
+      ),
+      // Standard-queue Maps tasks for scheduled local rank checks (up to 100
+      // per batch; billed at task_post, collection is free).
+      localRankCheckTaskPost: meter(
+        customer,
+        postLocalRankCheckTasks,
+        dataforseoPricing.serp.localRankCheckTaskPost,
+        "local_seo",
+      ),
     },
     labs: {
       // Callers (e.g. the keyword-metrics MCP tool) can attribute the spend to
@@ -130,98 +299,64 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
       // rank_tracking when omitted.
       keywordOverview: meter(
         customer,
-        (s) => s.fetchKeywordOverview,
+        fetchKeywordOverview,
+        dataforseoPricing.labs.keywordOverview,
         "rank_tracking",
       ),
-      serpCompetitors: meter(customer, (s) => s.fetchSerpCompetitors),
+      serpCompetitors: meter(
+        customer,
+        fetchSerpCompetitors,
+        dataforseoPricing.labs.serpCompetitors,
+        "keyword_research",
+      ),
     },
     lighthouse: {
-      live: meter(customer, (s) => s.fetchLighthouseResult),
+      live: meter(
+        customer,
+        fetchLighthouseResult,
+        dataforseoPricing.lighthouse.live,
+        "site_audit",
+      ),
     },
     aiSearch: {
-      mentionsSearch: meter(customer, (s) => s.fetchLlmMentionsSearch),
-      aggregatedMetrics: meter(customer, (s) => s.fetchLlmAggregatedMetrics),
-      topPages: meter(customer, (s) => s.fetchLlmTopPages),
-      crossAggregatedMetrics: meter(
+      llmResponse: meter(
         customer,
-        (s) => s.fetchLlmCrossAggregatedMetrics,
+        fetchLlmResponse,
+        dataforseoPricing.aiSearch.llmResponse,
+        "ai_prompt_responses",
       ),
-      llmResponse: meter(customer, (s) => s.fetchLlmResponse),
+      // DataForSEO charges at task_post. Settle the batch once with the
+      // reported costs of the initial submission and any free-item retries.
+      trackingTaskPost: (
+        input: Parameters<typeof postAiTrackingTasks>[0] & {
+          reservation?: SearchHold;
+        },
+      ) =>
+        postSearchBatch({
+          customer,
+          provider: "dataforseo",
+          creditFeature: "ai_prompt_responses",
+          estimatedUsd: dataforseoPricing.aiSearch.trackingTaskPost(input),
+          execute: () => postAiTrackingTasks(input),
+          reservation: input.reservation,
+        }),
+      // A manual run's live answers share one credit hold and one settle (see
+      // meterProviderCalls). Resolves per call, in order.
+      trackingLiveBatch: (
+        inputs: Parameters<typeof fetchAiTrackingLiveAnswer>[0][],
+        research?: ResearchMeter,
+      ) =>
+        meterProviderCalls(
+          research ?? {
+            customer,
+            provider: "dataforseo",
+            creditFeature: "ai_prompt_responses",
+          },
+          inputs.map((input) => ({
+            execute: () => fetchAiTrackingLiveAnswer(input),
+            estimatedUsd: dataforseoPricing.aiSearch.trackingLive(input),
+          })),
+        ),
     },
   } as const;
-}
-
-async function meterDataforseoCall<T>(
-  customer: BillingCustomerContext,
-  execute: () => Promise<DataforseoApiResponse<T>>,
-  creditFeature?: CreditFeature,
-): Promise<T> {
-  const isHostedMode = await isHostedServerAuthMode();
-
-  if (!isHostedMode) {
-    const result = await execute();
-    return result.data;
-  }
-
-  const billingCustomer = await getOrCreateOrganizationCustomer(customer);
-
-  const { monthlyRemaining } = await assertUsageCreditsAvailable(
-    billingCustomer.id,
-  );
-
-  let result: DataforseoApiResponse<T>;
-  try {
-    result = await execute();
-  } catch (error) {
-    if (error instanceof DataforseoChargedTaskError) {
-      // A malformed request (DataForSEO "Invalid Field: ...") that DataForSEO
-      // did not bill returns no value to the customer, so don't charge — surface
-      // it as a non-reportable VALIDATION_ERROR. If DataForSEO still billed us
-      // (costUsd > 0), fall through to the normal charge + capture path so the
-      // spend stays metered and visible instead of silently eaten.
-      if (error.isInvalidField && error.billing.costUsd <= 0) {
-        throw new AppError("VALIDATION_ERROR", error.message);
-      }
-      await trackDataforseoCost({
-        customer,
-        customerId: billingCustomer.id,
-        billing: error.billing,
-        monthlyRemaining,
-        creditFeature,
-      });
-    }
-    throw error;
-  }
-
-  await trackDataforseoCost({
-    customer,
-    customerId: billingCustomer.id,
-    billing: result.billing,
-    monthlyRemaining,
-    creditFeature,
-  });
-
-  return result.data;
-}
-
-async function trackDataforseoCost(args: {
-  customer: BillingCustomerContext;
-  customerId: string;
-  billing: DataforseoApiCallCost;
-  monthlyRemaining: number;
-  creditFeature?: CreditFeature;
-}) {
-  await trackUsageCreditSpend({
-    customer: args.customer,
-    customerId: args.customerId,
-    creditFeature:
-      args.creditFeature ?? mapDataforseoPathToCreditFeature(args.billing.path),
-    costUsd: args.billing.costUsd,
-    monthlyRemaining: args.monthlyRemaining,
-    properties: {
-      provider: "dataforseo",
-      paths: [args.billing.path.join("/")],
-      fromCache: false,
-    },
-  });
 }

@@ -76,42 +76,29 @@ export const EMPTY_TOP_PAGES_FILTERS: TopPagesFilterValues = {
   maxRank: "",
 };
 
-export const BACKLINKS_FILTER_FIELDS = [
-  "include",
-  "exclude",
-  "minDomainRank",
-  "maxDomainRank",
-  "minLinkAuthority",
-  "maxLinkAuthority",
-  "minSpamScore",
-  "maxSpamScore",
-  "linkType",
-  "hideLost",
-  "hideBroken",
-] as const satisfies ReadonlyArray<keyof BacklinksTabFilterValues>;
-export const REFERRING_DOMAINS_FILTER_FIELDS = [
-  "include",
-  "exclude",
-  "minBacklinks",
-  "maxBacklinks",
-  "minRank",
-  "maxRank",
-  "minSpamScore",
-  "maxSpamScore",
-] as const satisfies ReadonlyArray<keyof ReferringDomainsFilterValues>;
-export const TOP_PAGES_FILTER_FIELDS = [
-  "include",
-  "exclude",
-  "minBacklinks",
-  "maxBacklinks",
-  "minReferringDomains",
-  "maxReferringDomains",
-  "minRank",
-  "maxRank",
-] as const satisfies ReadonlyArray<keyof TopPagesFilterValues>;
-
 export function countActiveFilters(values: Record<string, string>): number {
   return Object.values(values).filter((v) => v.trim() !== "").length;
+}
+
+export function backlinksFilterConditionLimit(
+  scope: ResearchScope,
+  hideSpam: boolean,
+): number {
+  return (
+    MAX_DATAFORSEO_FILTER_CONDITIONS -
+    (scope === "subfolder" ? BACKLINKS_SUBFOLDER_FILTER_CONDITIONS : 0) -
+    (hideSpam ? 2 : 0)
+  );
+}
+
+export function backlinksFilterBudgetError(
+  values: BacklinksTabFilterValues,
+  scope: ResearchScope,
+  hideSpam: boolean,
+): string | null {
+  const limit = backlinksFilterConditionLimit(scope, hideSpam);
+  if (countFilterConditions(values) <= limit) return null;
+  return `These filters need more than the ${limit} conditions one request allows. Each word and each range counts as one. Remove some in Filters${hideSpam ? ", or turn off Hide likely spam" : ""}.`;
 }
 
 /**
@@ -188,3 +175,8 @@ export function toTopPagesFiltersPayload(
     maxRank: toNumberOrUndefined(values.maxRank),
   };
 }
+import { MAX_DATAFORSEO_FILTER_CONDITIONS } from "@/types/schemas/domain";
+import {
+  BACKLINKS_SUBFOLDER_FILTER_CONDITIONS,
+  type ResearchScope,
+} from "@/shared/researchScope";

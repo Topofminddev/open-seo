@@ -1,20 +1,37 @@
 import { normalizeExportValue, type CsvValue, type ExportValue } from "./csv";
+import { safeHttpUrl } from "@/shared/safe-url";
 
 export const GOOGLE_SHEETS_NEW_URL = "https://sheets.new";
+
+/**
+ * Copies plain text. The Clipboard API exists only on HTTPS and localhost, so
+ * a self-hosted app on plain HTTP copies through the browser's copy command.
+ */
+export async function copyText(text: string): Promise<void> {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.select();
+  const copied = document.execCommand("copy");
+  area.remove();
+  if (!copied) throw new Error("Couldn't copy to the clipboard.");
+}
 
 export async function copyTableToClipboard(
   headers: string[],
   rows: CsvValue[][],
 ): Promise<void> {
-  if (typeof navigator === "undefined" || !navigator.clipboard?.write) {
-    throw new Error("Clipboard API not available in this browser.");
-  }
-
   const safeRows = rows.map((row) =>
     row.map((value) => normalizeExportValue(value ?? "")),
   );
 
   const tsv = buildTsv(headers, safeRows);
+  // Without the Clipboard API (plain HTTP), the table goes in as text only.
+  if (!navigator.clipboard?.write) return copyText(tsv);
   const html = buildHtmlTable(headers, safeRows);
 
   // Wrap blobs in Promise.resolve for Safari <17.4 compatibility — older
@@ -54,20 +71,11 @@ function buildHtmlTable(headers: string[], rows: ExportValue[][]): string {
 function escapeHtmlCell(value: ExportValue): string {
   if (typeof value === "number" || typeof value === "boolean")
     return String(value);
-  if (isLinkableUrl(value)) {
+  if (safeHttpUrl(value)) {
     const safeValue = escapeHtml(value);
     return `<a href="${escapeHtml(value)}">${safeValue}</a>`;
   }
   return escapeHtml(value);
-}
-
-function isLinkableUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
-    return false;
-  }
 }
 
 function escapeHtml(value: string): string {

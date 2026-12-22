@@ -1,21 +1,29 @@
-import { useForm } from "@tanstack/react-form";
 import { Link, createFileRoute } from "@tanstack/react-router";
+import { useAppForm } from "@/client/components/form/useAppForm";
+import { Btn } from "@/client/components/optic";
 import {
   AuthPageCard,
   AuthPageShell,
   authRedirectSearchSchema,
 } from "@/client/features/auth/AuthPage";
-import { getFieldError, getFormError } from "@/client/lib/forms";
+import { Note } from "@/client/features/settings/optic/layout";
+import { getFormError } from "@/client/lib/forms";
 import { authClient } from "@/lib/auth-client";
-import { isHostedClientAuthMode } from "@/lib/auth-mode";
+import { isHostedClientAuthMode, usesBetterAuthClient } from "@/lib/auth-mode";
 import { getSignInSearch, normalizeAuthRedirect } from "@/lib/auth-redirect";
 import { z } from "zod";
+import { wordmarkPreloadLinks } from "@/client/components/Wordmark";
+import { pageHead } from "@/client/lib/pageHead";
 
 const forgotPasswordSchema = z.object({
   email: z.string().trim().email("Enter a valid email address."),
 });
 
 export const Route = createFileRoute("/forgot-password")({
+  head: () => ({
+    ...pageHead("Forgot password"),
+    links: wordmarkPreloadLinks,
+  }),
   validateSearch: authRedirectSearchSchema,
   component: ForgotPasswordPage,
 });
@@ -24,8 +32,11 @@ function ForgotPasswordPage() {
   const search = Route.useSearch();
   const redirectTo = normalizeAuthRedirect(search.redirect);
   const isHostedMode = isHostedClientAuthMode();
+  // Self-hosted accounts have no email transport; the operator resets
+  // passwords with the admin command.
+  const isOperatorReset = !isHostedMode && usesBetterAuthClient();
 
-  const form = useForm({
+  const form = useAppForm({
     defaultValues: {
       email: "",
     },
@@ -80,17 +91,19 @@ function ForgotPasswordPage() {
               title={isSuccess ? "Check your email" : "Forgot password"}
               helperText={
                 isSuccess
-                  ? `If an account exists for ${submittedEmail}, we sent a reset link.`
+                  ? undefined
                   : isHostedMode
                     ? "Enter your email and we'll send you a password reset link."
-                    : "Password reset isn't available right now."
+                    : isOperatorReset
+                      ? "Ask your server administrator to reset your password."
+                      : "Password reset isn't available right now."
               }
               footer={
-                <p className="text-sm">
+                <p>
                   <Link
                     to="/sign-in"
                     search={getSignInSearch(redirectTo)}
-                    className="text-base-content/50 hover:text-base-content transition-colors"
+                    className="o-auth-link o-auth-link-quiet"
                   >
                     Back to sign in
                   </Link>
@@ -98,56 +111,43 @@ function ForgotPasswordPage() {
               }
             >
               {isSuccess ? (
-                <div className="alert alert-success">
-                  <span>
-                    If an account exists for that email, you'll receive password
-                    reset instructions shortly.
-                  </span>
-                </div>
+                <Note tone="ok">
+                  If an account exists for {submittedEmail}, you'll receive
+                  password reset instructions shortly. Don't see it? Check your
+                  spam folder.
+                </Note>
               ) : (
-                <form
-                  className="space-y-4"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    void form.handleSubmit();
-                  }}
-                >
-                  <form.Field name="email">
-                    {(field) => {
-                      const error = getFieldError(field.state.meta.errors);
+                <form.AppForm>
+                  <form.Form className="space-y-4">
+                    <form.AppField name="email">
+                      {(field) => (
+                        <field.TextField
+                          label="Email address"
+                          type="email"
+                          placeholder="Email address..."
+                          autoComplete="email"
+                          disabled={!isHostedMode}
+                          required
+                        />
+                      )}
+                    </form.AppField>
 
-                      return (
-                        <div>
-                          <input
-                            type="email"
-                            className="input input-bordered w-full"
-                            placeholder="Email address..."
-                            value={field.state.value}
-                            onChange={(event) =>
-                              field.handleChange(event.target.value)
-                            }
-                            autoComplete="email"
-                            disabled={!isHostedMode}
-                            required
-                          />
-                          {error ? (
-                            <p className="mt-1 text-sm text-error">{error}</p>
-                          ) : null}
-                        </div>
-                      );
-                    }}
-                  </form.Field>
-
-                  {errorMessage ? (
-                    <p className="text-sm text-error">{errorMessage}</p>
-                  ) : null}
-                  <button
-                    className="btn btn-soft w-full"
-                    disabled={!isHostedMode || isSubmitting}
-                  >
-                    {isSubmitting ? "Sending reset link..." : "Send reset link"}
-                  </button>
-                </form>
+                    {errorMessage ? (
+                      <Note tone="bad">{errorMessage}</Note>
+                    ) : null}
+                    <Btn
+                      type="submit"
+                      size="lg"
+                      className="w-full"
+                      pending={isSubmitting}
+                      disabled={!isHostedMode}
+                    >
+                      {isSubmitting
+                        ? "Sending reset link..."
+                        : "Send reset link"}
+                    </Btn>
+                  </form.Form>
+                </form.AppForm>
               )}
             </AuthPageCard>
           );

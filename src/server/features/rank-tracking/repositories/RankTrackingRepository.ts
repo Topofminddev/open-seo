@@ -1,41 +1,57 @@
-import {
-  and,
-  asc,
-  count,
-  desc,
-  eq,
-  inArray,
-  isNull,
-  lte,
-  max,
-  ne,
-} from "drizzle-orm";
+import { clampSerpDepth } from "@/server/lib/serp-results";
+import { and, asc, eq, inArray, isNull, lte, max, ne, sql } from "drizzle-orm";
 import type { InferInsertModel } from "drizzle-orm";
 import { db } from "@/db";
 import {
   rankTrackingConfigs,
   rankCheckRuns,
-  rankSnapshots,
   rankTrackingKeywords,
   projects,
 } from "@/db/schema";
-import { DB_BATCH_SIZE, executeInBatches } from "@/db/runBatch";
+import { AppError } from "@/server/lib/errors";
+import { runBatch } from "@/db/runBatch";
 import type { RankTrackingSkipReason } from "@/shared/rank-tracking";
 import {
+  keywordInsertStatements,
+  getKeywordsForConfig,
+  getTopKeywordsForProject,
+  addKeywordsToConfig,
+  removeKeywordsFromConfig,
+  setKeywordsPinned,
+  updateKeywordMetrics,
+  getKeywordCountsForConfigs,
+} from "./keywordQueries";
+import {
   getLatestSnapshotsForKeywords,
+  getBestPositionsForKeywords,
   getSnapshotsBeforeDate,
   getEarliestSnapshotsForKeywords,
+  getEarliestSnapshotsSince,
   getKeywordHistory,
   getConfigTrend,
   getPositionMatrix,
 } from "./snapshotQueries";
+import {
+  tryCreateRun,
+  updateRun,
+  getRunById,
+  getLatestRunForConfig,
+  getActiveRunForConfig,
+  getConfigIdsWithActiveRun,
+  getTaskUnitsInFlight,
+  insertSnapshots,
+  upsertSnapshots,
+  updateSnapshotUrls,
+  deleteNotFoundSnapshots,
+  getSnapshotsForRun,
+} from "./runQueries";
 
 // ---------------------------------------------------------------------------
 // Config CRUD
 // ---------------------------------------------------------------------------
 
 async function getConfigsForProject(projectId: string) {
-  return db
+  const configs = await db
     .select()
     .from(rankTrackingConfigs)
     .where(
@@ -45,6 +61,10 @@ async function getConfigsForProject(projectId: string) {
       ),
     )
     .orderBy(rankTrackingConfigs.createdAt);
+  return configs.map((config) => ({
+    ...config,
+    serpDepth: clampSerpDepth(config.serpDepth),
+  }));
 }
 
 async function getConfigById({
@@ -67,20 +87,34 @@ async function getConfigById({
   return rows[0] ?? null;
 }
 
-async function getConfigByProjectDomainLocation(
+// Read the retained keywords with the config and compare them in the write.
+// A single bind covers up to 5,000 UUIDs without exceeding D1's parameter limit.
+const keywordIds = sql<string>`coalesce(string_agg(${rankTrackingKeywords.id}, ',' order by ${rankTrackingKeywords.id}), '')`;
+
+async function getConfigByProjectDomainMarket(
   projectId: string,
   domain: string,
   locationCode: number,
+  languageCode: string,
   locationName: string | null,
 ) {
   const rows = await db
-    .select()
+    .select({
+      id: rankTrackingConfigs.id,
+      isActive: rankTrackingConfigs.isActive,
+      keywordIds,
+    })
     .from(rankTrackingConfigs)
+    .leftJoin(
+      rankTrackingKeywords,
+      eq(rankTrackingKeywords.configId, rankTrackingConfigs.id),
+    )
     .where(
       and(
         eq(rankTrackingConfigs.projectId, projectId),
         eq(rankTrackingConfigs.domain, domain),
         eq(rankTrackingConfigs.locationCode, locationCode),
+        eq(rankTrackingConfigs.languageCode, languageCode),
         // National (NULL) and per-city configs are distinct rows — mirrors
         // the partial unique indexes, so a national config and any number of
         // city configs can coexist for the same domain.
@@ -89,6 +123,7 @@ async function getConfigByProjectDomainLocation(
           : eq(rankTrackingConfigs.locationName, locationName),
       ),
     )
+    .groupBy(rankTrackingConfigs.id, rankTrackingConfigs.isActive)
     .limit(1);
   return rows[0] ?? null;
 }
@@ -99,20 +134,70 @@ async function createConfig(
   await db.insert(rankTrackingConfigs).values(data);
 }
 
+async function createConfigWithKeywords(
+  data: InferInsertModel<typeof rankTrackingConfigs>,
+  keywords: (typeof rankTrackingKeywords.$inferInsert)[],
+) {
+  await runBatch((tx) => [
+    tx.insert(rankTrackingConfigs).values(data),
+    ...keywordInsertStatements(tx, keywords),
+  ]);
+}
+
 async function updateConfig(
   configId: string,
   projectId: string,
-  data: Partial<InferInsertModel<typeof rankTrackingConfigs>>,
+  data: Partial<InferInsertModel<typeof rankTrackingConfigs>> & {
+    reactivation?: { domain: string; keywordIds: string };
+  },
 ) {
-  await db
+  const { reactivation, ...updates } = data;
+  const query = db
     .update(rankTrackingConfigs)
-    .set(data)
+    .set(updates)
     .where(
       and(
         eq(rankTrackingConfigs.id, configId),
         eq(rankTrackingConfigs.projectId, projectId),
+        reactivation &&
+          and(
+            eq(rankTrackingConfigs.domain, reactivation.domain),
+            eq(rankTrackingConfigs.isActive, false),
+            sql`(select ${keywordIds} from ${rankTrackingKeywords}
+            where ${rankTrackingKeywords.configId} = ${configId}) = ${reactivation.keywordIds}`,
+          ),
       ),
     );
+  if (!reactivation) {
+    await query;
+    return;
+  }
+  const changed = await query.returning({ id: rankTrackingConfigs.id });
+  if (!changed.length)
+    throw new AppError(
+      "CONFLICT",
+      "The tracker changed during reactivation. Refresh the tracker and try again.",
+    );
+}
+
+async function reactivateConfigWithKeywords(
+  configId: string,
+  projectId: string,
+  data: Partial<InferInsertModel<typeof rankTrackingConfigs>>,
+  keywords: (typeof rankTrackingKeywords.$inferInsert)[],
+) {
+  await runBatch((tx) => [
+    tx
+      .update(rankTrackingConfigs)
+      .set(data)
+      .where(
+        and(
+          eq(rankTrackingConfigs.id, configId),
+          eq(rankTrackingConfigs.projectId, projectId),
+        ),
+      ),
+    ...keywordInsertStatements(tx, keywords),
+  ]);
 }
 
 // Caps per-tick loop work (claims, per-org plan checks) against the cron
@@ -198,169 +283,6 @@ async function claimDueConfig(input: {
   return claimed.length > 0;
 }
 
-// ---------------------------------------------------------------------------
-// Run CRUD
-// ---------------------------------------------------------------------------
-
-/**
- * Try to insert a new pending run. Returns true when inserted, or false if blocked
- * by the partial unique index on (config_id) WHERE status IN ('pending',
- * 'running') — i.e. another active run exists for this config.
- *
- * This is how duplicate-trigger protection is enforced: the DB rejects the
- * second insert rather than a separate lock table.
- */
-async function tryCreateRun(data: {
-  id: string;
-  configId: string;
-  projectId: string;
-  keywordsTotal: number;
-  isSubsetRun?: boolean;
-}) {
-  const inserted = await db
-    .insert(rankCheckRuns)
-    .values({ ...data, status: "pending" })
-    .onConflictDoNothing()
-    .returning({ id: rankCheckRuns.id });
-  return Boolean(inserted[0]);
-}
-
-async function updateRun(
-  runId: string,
-  data: Partial<InferInsertModel<typeof rankCheckRuns>>,
-) {
-  await db.update(rankCheckRuns).set(data).where(eq(rankCheckRuns.id, runId));
-}
-
-async function getRunById(runId: string) {
-  const rows = await db
-    .select()
-    .from(rankCheckRuns)
-    .where(eq(rankCheckRuns.id, runId))
-    .limit(1);
-  return rows[0] ?? null;
-}
-
-async function getLatestRunForConfig(configId: string) {
-  const rows = await db
-    .select()
-    .from(rankCheckRuns)
-    .where(eq(rankCheckRuns.configId, configId))
-    .orderBy(desc(rankCheckRuns.startedAt))
-    .limit(1);
-  return rows[0] ?? null;
-}
-
-/**
- * Returns the currently active (pending or running) run for a config, if any.
- * At most one such row exists, enforced by the partial unique index.
- */
-async function getActiveRunForConfig(configId: string) {
-  const rows = await db
-    .select()
-    .from(rankCheckRuns)
-    .where(
-      and(
-        eq(rankCheckRuns.configId, configId),
-        inArray(rankCheckRuns.status, ["pending", "running"]),
-      ),
-    )
-    .limit(1);
-  return rows[0] ?? null;
-}
-
-// ---------------------------------------------------------------------------
-// Snapshots
-// ---------------------------------------------------------------------------
-
-async function insertSnapshots(
-  snapshots: Array<
-    Omit<InferInsertModel<typeof rankSnapshots>, "id" | "checkedAt">
-  >,
-) {
-  // Target the (run, keyword, device) unique index explicitly. An UNtargeted
-  // ON CONFLICT DO NOTHING also swallows a primary-key collision, which would
-  // silently drop every row if the `id` serial sequence ever drifts behind
-  // max(id) (e.g. after a data import that copied explicit ids). Scoping the
-  // clause to the intended dedupe index keeps re-runs idempotent while letting
-  // a pk collision surface as a loud duplicate-key error instead of data loss.
-  await executeInBatches(snapshots, (tx, snapshot) =>
-    tx
-      .insert(rankSnapshots)
-      .values(snapshot)
-      .onConflictDoNothing({
-        target: [
-          rankSnapshots.runId,
-          rankSnapshots.trackingKeywordId,
-          rankSnapshots.device,
-        ],
-      }),
-  );
-}
-
-async function getSnapshotsForRun(runId: string) {
-  return db.select().from(rankSnapshots).where(eq(rankSnapshots.runId, runId));
-}
-
-// ---------------------------------------------------------------------------
-// Tracking keywords per config
-// ---------------------------------------------------------------------------
-
-async function getKeywordsForConfig(configId: string) {
-  return db
-    .select()
-    .from(rankTrackingKeywords)
-    .where(eq(rankTrackingKeywords.configId, configId))
-    .orderBy(rankTrackingKeywords.createdAt);
-}
-
-async function addKeywordsToConfig(
-  keywords: Array<{ id: string; configId: string; keyword: string }>,
-) {
-  const insertedIds: string[] = [];
-
-  // Keep each statement below D1's bound-parameter limit and return only rows
-  // that actually won the unique(config_id, keyword) race.
-  const insertBatchSize = 25;
-  for (let i = 0; i < keywords.length; i += insertBatchSize) {
-    const chunk = keywords.slice(i, i + insertBatchSize);
-    const inserted = await db
-      .insert(rankTrackingKeywords)
-      .values(chunk)
-      .onConflictDoNothing()
-      .returning({ id: rankTrackingKeywords.id });
-    insertedIds.push(...inserted.map((row) => row.id));
-  }
-
-  return insertedIds;
-}
-
-async function removeKeywordsFromConfig(
-  keywordIds: string[],
-  configId: string,
-) {
-  if (keywordIds.length === 0) return [];
-
-  const removedIds: string[] = [];
-  // One extra bind is used by configId; keep each IN list below D1's ~100
-  // parameter ceiling while preserving the config ownership predicate.
-  const deleteBatchSize = 90;
-  for (let i = 0; i < keywordIds.length; i += deleteBatchSize) {
-    const chunk = keywordIds.slice(i, i + deleteBatchSize);
-    const removed = await db
-      .delete(rankTrackingKeywords)
-      .where(
-        and(
-          inArray(rankTrackingKeywords.id, chunk),
-          eq(rankTrackingKeywords.configId, configId),
-        ),
-      )
-      .returning({ id: rankTrackingKeywords.id });
-    removedIds.push(...removed.map((row) => row.id));
-  }
-  return removedIds;
-}
-
 async function getConfigSummaries(projectId: string) {
   const configs = await getConfigsForProject(projectId);
   if (configs.length === 0) return [];
@@ -383,12 +305,13 @@ async function getConfigSummaries(projectId: string) {
     .groupBy(rankCheckRuns.configId)
     .as("latestStarted");
 
-  // Join back to get status + completedAt for each config's latest run
+  // Join back to get completedAt + errorMessage for each config's latest run
   const latestRuns = await db
     .select({
       configId: rankCheckRuns.configId,
       status: rankCheckRuns.status,
       completedAt: rankCheckRuns.completedAt,
+      errorMessage: rankCheckRuns.errorMessage,
     })
     .from(rankCheckRuns)
     .innerJoin(
@@ -399,77 +322,30 @@ async function getConfigSummaries(projectId: string) {
       ),
     );
 
-  const latestRunMap = new Map<
-    string,
-    { status: string; completedAt: string | null }
-  >();
-  for (const run of latestRuns) {
-    latestRunMap.set(run.configId, {
-      status: run.status,
-      completedAt: run.completedAt,
-    });
-  }
+  const latestRunMap = new Map(latestRuns.map((run) => [run.configId, run]));
 
-  return configs.map((config) => ({
-    ...config,
-    keywordCount: kwCountMap.get(config.id) ?? 0,
-    lastRunStatus: latestRunMap.get(config.id)?.status ?? null,
-    lastRunCompletedAt: latestRunMap.get(config.id)?.completedAt ?? null,
-  }));
-}
-
-async function updateKeywordMetrics(
-  updates: Array<{
-    id: string;
-    searchVolume: number | null;
-    keywordDifficulty: number | null;
-    cpc: number | null;
-    metricsFetchedAt: string;
-  }>,
-) {
-  await executeInBatches(updates, (tx, u) =>
-    tx
-      .update(rankTrackingKeywords)
-      .set({
-        searchVolume: u.searchVolume,
-        keywordDifficulty: u.keywordDifficulty,
-        cpc: u.cpc,
-        metricsFetchedAt: u.metricsFetchedAt,
-      })
-      .where(eq(rankTrackingKeywords.id, u.id)),
-  );
-}
-
-async function getKeywordCountForConfig(configId: string) {
-  const rows = await db
-    .select({ value: count() })
-    .from(rankTrackingKeywords)
-    .where(eq(rankTrackingKeywords.configId, configId));
-  return rows[0]?.value ?? 0;
-}
-
-/** Keyword counts keyed by config id. Configs with no keywords are absent. */
-async function getKeywordCountsForConfigs(configIds: string[]) {
-  // Chunked so the IN list stays under D1's ~100 bound-parameter cap.
-  const counts = new Map<string, number>();
-  for (let i = 0; i < configIds.length; i += DB_BATCH_SIZE) {
-    const chunk = configIds.slice(i, i + DB_BATCH_SIZE);
-    const rows = await db
-      .select({ configId: rankTrackingKeywords.configId, value: count() })
-      .from(rankTrackingKeywords)
-      .where(inArray(rankTrackingKeywords.configId, chunk))
-      .groupBy(rankTrackingKeywords.configId);
-    for (const row of rows) counts.set(row.configId, row.value);
-  }
-  return counts;
+  return configs.map((config) => {
+    const latestRun = latestRunMap.get(config.id);
+    return {
+      ...config,
+      keywordCount: kwCountMap.get(config.id) ?? 0,
+      lastRunCompletedAt: latestRun?.completedAt ?? null,
+      // A finished run only has an error message when it failed or was partial.
+      lastRunIncomplete: Boolean(latestRun?.errorMessage),
+      checkRunning:
+        latestRun?.status === "pending" || latestRun?.status === "running",
+    };
+  });
 }
 
 export const RankTrackingRepository = {
   getConfigsForProject,
   getConfigById,
-  getConfigByProjectDomainLocation,
+  getConfigByProjectDomainMarket,
   createConfig,
+  createConfigWithKeywords,
   updateConfig,
+  reactivateConfigWithKeywords,
   getDueConfigsWithOrganization,
   claimDueConfig,
   tryCreateRun,
@@ -477,18 +353,26 @@ export const RankTrackingRepository = {
   getRunById,
   getLatestRunForConfig,
   getActiveRunForConfig,
+  getConfigIdsWithActiveRun,
+  getTaskUnitsInFlight,
   insertSnapshots,
+  upsertSnapshots,
+  updateSnapshotUrls,
+  deleteNotFoundSnapshots,
   getSnapshotsForRun,
   getKeywordsForConfig,
+  getTopKeywordsForProject,
   addKeywordsToConfig,
   removeKeywordsFromConfig,
+  setKeywordsPinned,
   updateKeywordMetrics,
-  getKeywordCountForConfig,
   getKeywordCountsForConfigs,
   getConfigSummaries,
   getLatestSnapshotsForKeywords,
+  getBestPositionsForKeywords,
   getSnapshotsBeforeDate,
   getEarliestSnapshotsForKeywords,
+  getEarliestSnapshotsSince,
   getKeywordHistory,
   getConfigTrend,
   getPositionMatrix,

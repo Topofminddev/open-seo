@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { QueryKey } from "@tanstack/react-query";
-import { Loader2, X } from "lucide-react";
+import { cssVars, Spinner } from "@/client/components/optic";
 import type { SearchTab } from "./types";
 import {
   KEYWORD_RESEARCH_STALE_TIME_MS,
@@ -9,18 +9,13 @@ import {
   buildKeywordResearchRequest,
   keywordResearchQueryFn,
 } from "@/client/features/keywords/hooks/useKeywordResearchData";
+import {
+  PROMPT_EXPLORER_STALE_TIME_MS,
+  buildPromptExplorerQueryKey,
+  promptExplorerQueryFn,
+} from "@/client/features/ai-search/promptExplorerQuery";
 import { getBacklinksOverview } from "@/serverFunctions/backlinks";
 import { getDomainOverview } from "@/serverFunctions/domain";
-export type { SearchTab } from "./types";
-
-type Props = {
-  activeTabId: string | null;
-  projectId: string;
-  tabs: SearchTab[];
-  onSelect: (tab: SearchTab) => void;
-  onClose: (tabId: string) => void;
-  onViewed: (tabId: string, when?: number) => void;
-};
 
 type SearchTabQueryConfig = {
   queryKey: QueryKey;
@@ -29,74 +24,7 @@ type SearchTabQueryConfig = {
   gcTime?: number;
 };
 
-export function SearchTabStrip({
-  activeTabId,
-  projectId,
-  tabs,
-  onSelect,
-  onClose,
-  onViewed,
-}: Props) {
-  if (tabs.length === 0) return null;
-
-  return (
-    <div className="rounded-xl border border-base-300 bg-base-100 p-1">
-      <div
-        role="tablist"
-        aria-label="Search tabs"
-        className="flex min-w-0 items-stretch gap-1 overflow-x-auto"
-      >
-        {tabs.map((tab) => {
-          const active = tab.id === activeTabId;
-          return (
-            <div
-              key={tab.id}
-              data-search-tab-id={tab.id}
-              className={`group flex shrink-0 items-stretch overflow-hidden rounded-md text-sm transition ${
-                active
-                  ? "bg-base-300 text-base-content shadow-sm"
-                  : "text-base-content/80 hover:bg-base-200"
-              }`}
-            >
-              <button
-                type="button"
-                role="tab"
-                data-search-tab-id={tab.id}
-                aria-selected={active}
-                className="flex min-w-0 items-center gap-1.5 px-2.5 py-1.5 text-left"
-                onClick={() => onSelect(tab)}
-              >
-                <SearchTabStatus
-                  tab={tab}
-                  projectId={projectId}
-                  active={active}
-                  onViewed={onViewed}
-                />
-                <span
-                  className="max-w-[10rem] truncate font-medium"
-                  title={tab.label}
-                >
-                  {tab.label}
-                </span>
-              </button>
-              <button
-                type="button"
-                data-search-tab-id={tab.id}
-                className="flex items-center px-1.5 text-base-content/50 opacity-60 transition hover:bg-base-content/10 hover:text-base-content hover:opacity-100 group-hover:opacity-100"
-                onClick={() => onClose(tab.id)}
-                aria-label={`Close ${tab.label} tab`}
-              >
-                <X className="size-3.5" />
-              </button>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-function SearchTabStatus({
+export function SearchTabStatus({
   tab,
   projectId,
   active,
@@ -150,16 +78,14 @@ function SearchTabStatusIndicator({
   status: "idle" | "loading" | "unviewed" | "error";
 }) {
   return (
-    <span
-      className="flex w-3.5 shrink-0 items-center justify-center"
-      aria-hidden
-    >
+    // Empty while idle, so the tab hides its status slot.
+    <span className="grid place-items-center" aria-hidden>
       {status === "loading" ? (
-        <Loader2 className="size-3 animate-spin text-base-content/50" />
+        <Spinner size="xs" />
       ) : status === "error" ? (
-        <span className="size-2 rounded-full bg-error" />
+        <i className="o-dot" style={cssVars({ "--c": "var(--o-bad)" })} />
       ) : status === "unviewed" ? (
-        <span className="size-2 rounded-full bg-primary" />
+        <i className="o-dot" style={cssVars({ "--c": "var(--o-accent)" })} />
       ) : null}
     </span>
   );
@@ -181,6 +107,16 @@ function getSearchTabQueryConfig(
             scope: input.scope,
           },
         }),
+    };
+  }
+
+  if (tab.input.type === "prompt") {
+    const input = tab.input;
+    return {
+      queryKey: buildPromptExplorerQueryKey(projectId, input),
+      queryFn: () => promptExplorerQueryFn(projectId, input),
+      staleTime: PROMPT_EXPLORER_STALE_TIME_MS,
+      gcTime: PROMPT_EXPLORER_STALE_TIME_MS,
     };
   }
 
@@ -214,9 +150,11 @@ function getSearchTabQueryConfig(
     projectId,
     keywordInput: input.keyword,
     locationCode: input.locationCode,
+    locationName: input.locationName,
     resultLimit: input.resultLimit,
     mode: input.mode,
     clickstream: input.clickstream,
+    groupKeywords: input.groupKeywords,
   });
 
   return {

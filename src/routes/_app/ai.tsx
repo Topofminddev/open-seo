@@ -1,366 +1,317 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { ArrowUpRight, ShieldAlert } from "lucide-react";
-import { getAuthMode, isHostedClientAuthMode } from "@/lib/auth-mode";
+import { useQuery } from "@tanstack/react-query";
+import { everyAppAccountQueryOptions } from "@/client/features/every-app/everyAppAccountQueries";
+import { z } from "zod";
+import { ArrowUpRightIcon } from "@phosphor-icons/react";
+import { getClientAuthMode } from "@/lib/auth-mode";
 import { captureClientEvent } from "@/client/lib/posthog";
-import { ClaudeIcon, CodexIcon } from "@/client/features/ai-mcp/AgentIcons";
-import { AvailableTools } from "@/client/features/ai-mcp/AvailableTools";
 import {
-  CodeBlock,
-  Collapsible,
-  CopyButton,
-} from "@/client/features/ai-mcp/SetupControls";
+  agentUpdatePrompt,
+  getAgentSetupPrompt,
+} from "@/client/features/ai-mcp/agentSetupPrompt";
+import { AgentList } from "@/client/features/ai-mcp/AgentList";
+import { CopyButton } from "@/client/components/optic";
+import {
+  NavSeg,
+  navLinkActive,
+  Note,
+  Row,
+  Section,
+  WorkspacePage,
+} from "@/client/features/settings/optic/layout";
+import { pageHead } from "@/client/lib/pageHead";
 
-const DISCORD_URL = "https://discord.gg/c9uGs3cFXr";
-const SUPPORT_EMAIL = "ben@openseo.so";
-const SAM_GITHUB_URL = "https://github.com/every-app/sam";
-const SKILL_NAMES = [
-  "seo-project-setup",
-  "seo-coach",
-  "keyword-research",
-  "keyword-clustering",
-  "competitive-landscape",
-  "competitor-analysis",
-  "link-prospecting",
-  "local-seo",
-  "seo-audit",
+const DOCS_URL = "https://openseo.so/docs/agent-setup";
+
+const COACH_DOCS_URL = "https://openseo.so/docs/skills/seo-coach";
+const SKILLS = [
+  ["seo-coach", "Explains where you stand and picks your next step."],
+  [
+    "seo-project-setup",
+    "Saves your goals, competitors, and key pages as shared context.",
+  ],
+  [
+    "seo-audit",
+    "One-page site audit built around a single do-this-week action.",
+  ],
+  [
+    "ai-visibility-audit",
+    "Finds the few changes most likely to get you cited in AI answers.",
+  ],
+  [
+    "ai-prompt-research",
+    "Finds what people ask ChatGPT about your market and who gets cited.",
+  ],
+  ["keyword-research", "Finds keyword opportunities from a few seed topics."],
+  ["keyword-clustering", "Groups keywords by intent and maps them to pages."],
+  ["competitive-landscape", "Maps who wins in your market and why."],
+  [
+    "competitor-analysis",
+    "Studies one competitor's keywords, content, and backlinks.",
+  ],
+  ["link-prospecting", "Finds link prospects and drafts outreach."],
+  ["local-seo", "Audits a Google Business Profile and Maps visibility."],
+  ["seo-report", "Saves any of the above as a report on your Reports page."],
 ];
-const SKILLS_INSTALL = `npx skills add every-app/open-seo`;
-const ALL_SKILLS_INSTALL = `npx skills add every-app/open-seo --skill '*'`;
-const CLAUDE_CODE_SKILLS_INSTALL = `npx skills add every-app/open-seo --skill '*' --agent claude-code`;
-const CODEX_SKILLS_INSTALL = `npx skills add every-app/open-seo --skill '*' --agent codex`;
-const SKILLS_MANUAL_INSTALL = `git clone https://github.com/every-app/open-seo.git
 
-# Codex
-mkdir -p ~/.codex/skills
-cp -R open-seo/.agents/skills/* ~/.codex/skills/
-
-# Claude Code
-mkdir -p ~/.claude/skills
-cp -R open-seo/.agents/skills/* ~/.claude/skills/`;
+const aiSearchSchema = z.object({
+  // Active tab. Omitted for the default "setup" tab.
+  tab: z.enum(["skills"]).optional().catch(undefined),
+});
 
 export const Route = createFileRoute("/_app/ai")({
+  head: () => pageHead("Agent setup"),
+  validateSearch: aiSearchSchema,
   component: AiPage,
 });
 
+const everyApp = getClientAuthMode() === "everyapp";
+
 function AiPage() {
-  const mcpUrl =
-    typeof window === "undefined"
-      ? "https://app.openseo.so/mcp"
-      : `${window.location.origin}/mcp`;
+  const { tab = "setup" } = Route.useSearch();
 
   return (
-    <div className="h-full overflow-auto bg-base-100 px-4 py-12 md:px-6 md:py-16 pb-24 md:pb-12">
-      <div className="mx-auto max-w-3xl">
-        <h1 className="text-2xl font-semibold">AI & MCP</h1>
-        <p className="mt-2 text-sm text-base-content/70 leading-relaxed">
-          Connect your AI agent to OpenSEO. Run keyword research, SERP analysis,
-          domain lookups, and backlink reviews from your editor or chat.
-        </p>
+    <WorkspacePage
+      title="Agent setup"
+      parent={
+        <Link className="o-crumb-link" to="/settings">
+          Settings
+        </Link>
+      }
+      description="The most powerful way to use OpenSEO is through the AI agent you already use. Set it up once, then ask it anything."
+      nav={
+        <NavSeg label="Agent setup sections">
+          <Link
+            to="/ai"
+            search={{}}
+            replace
+            activeOptions={{ exact: true, includeSearch: true }}
+            activeProps={navLinkActive}
+          >
+            Set up your agent
+          </Link>
+          <Link
+            to="/ai"
+            search={{ tab: "skills" }}
+            replace
+            activeOptions={{ exact: true, includeSearch: true }}
+            activeProps={navLinkActive}
+          >
+            Skills
+          </Link>
+        </NavSeg>
+      }
+    >
+      {tab === "skills" ? (
+        <SkillsList />
+      ) : everyApp ? (
+        <EveryAppAgentSetup />
+      ) : (
+        <AgentSetup />
+      )}
+    </WorkspacePage>
+  );
+}
 
-        {getAuthMode(import.meta.env.AUTH_MODE) === "cloudflare_access" ? (
-          <div className="alert alert-warning mt-6 text-sm" role="alert">
-            <ShieldAlert className="size-4 shrink-0" />
-            <span>
-              This instance is behind Cloudflare Access. MCP clients cannot
-              connect until Managed OAuth is enabled on your Access application.{" "}
+function CoachTip() {
+  return (
+    <p className="o-ws-foot-note">
+      Once connected, ask your agent to use{" "}
+      <a
+        href={COACH_DOCS_URL}
+        target="_blank"
+        rel="noreferrer"
+        className="o-ws-link"
+      >
+        SEO Coach
+      </a>{" "}
+      to help you choose what to do next.
+    </p>
+  );
+}
+
+function AgentSetup() {
+  const origin = window.location.origin;
+  const mcpUrl = `${origin}/mcp`;
+  const prompt = getAgentSetupPrompt(origin);
+  return (
+    <>
+      <Section
+        title="Connect your agent"
+        description="Paste the setup prompt into your agent to connect OpenSEO and install its SEO skills. It will guide you through any manual steps."
+        footer={<CoachTip />}
+      >
+        <div className="o-ws-agent-setup">
+          <AgentList />
+          <div className="o-ws-agent-actions">
+            <CopyButton
+              variant="primary"
+              size="lg"
+              value={prompt}
+              label="Copy setup prompt"
+              successMessage="Setup prompt copied"
+              onCopy={() => captureClientEvent("mcp:setup_prompt_copy")}
+            />
+            <a
+              href={`${DOCS_URL}#set-up-your-agent`}
+              target="_blank"
+              rel="noreferrer"
+              className="o-btn o-btn-quiet"
+            >
+              Setup instructions
+              <ArrowUpRightIcon aria-hidden />
+            </a>
+          </div>
+        </div>
+      </Section>
+
+      <Section
+        title="Update your skills"
+        description="Already connected? Paste the update prompt into your agent to get the latest OpenSEO skills while preserving your connection settings and personal edits."
+      >
+        <div className="o-ws-agent-actions o-ws-agent-update">
+          <CopyButton
+            size="md"
+            value={agentUpdatePrompt}
+            label="Copy update prompt"
+            successMessage="Update prompt copied"
+            onCopy={() => captureClientEvent("mcp:update_prompt_copy")}
+          />
+          <a
+            href={`${DOCS_URL}#update-your-skills`}
+            target="_blank"
+            rel="noreferrer"
+            className="o-btn o-btn-quiet"
+          >
+            Update instructions
+            <ArrowUpRightIcon aria-hidden />
+          </a>
+        </div>
+      </Section>
+
+      <Section title="Connection details">
+        <Row label="MCP server URL">
+          <div className="o-ws-url">
+            <code>{mcpUrl}</code>
+            <CopyButton
+              value={mcpUrl}
+              successMessage="MCP URL copied"
+              label="Copy MCP URL"
+              variant="quiet"
+              iconOnly
+              onCopy={() => captureClientEvent("mcp:setup_url_copy")}
+            />
+          </div>
+        </Row>
+        {getClientAuthMode() === "cloudflare_access" ? (
+          <div className="o-ws-row-note">
+            <Note>
+              This instance is behind Cloudflare Access, so MCP clients connect
+              through Managed OAuth on your Access application. If a client gets
+              a login page instead of connecting, check that Managed OAuth is
+              on.{" "}
               <a
-                href="https://openseo.so/docs/self-hosting/cloudflare#connect-the-mcp-server-through-cloudflare-access"
+                href="https://github.com/every-app/open-seo/blob/main/docs/SELF_HOSTING_CLOUDFLARE_OPERATIONS.md#through-cloudflare-access"
                 target="_blank"
                 rel="noreferrer"
-                className="link font-medium"
               >
                 Setup guide
               </a>
-            </span>
+            </Note>
           </div>
         ) : null}
+      </Section>
+    </>
+  );
+}
 
-        <section className="mt-8">
-          <div className="rounded-lg border border-base-300 bg-base-200 px-4 py-3.5">
-            <div className="flex items-center justify-between gap-3">
-              <p className="text-xs font-medium uppercase tracking-wide text-base-content/50">
-                MCP server URL
-              </p>
+function SkillsList() {
+  return (
+    <Section
+      title="Skills"
+      count={SKILLS.length}
+      description={
+        <>
+          {everyApp ? (
+            <>
+              Install them with <code>npx skills add every-app/open-seo</code>.
+            </>
+          ) : (
+            "The setup prompt installs these."
+          )}{" "}
+          Run one by name when you want a full report instead of a quick answer.
+        </>
+      }
+      flush
+    >
+      <ul className="o-ws-skills">
+        {SKILLS.map(([name, blurb]) => (
+          <li key={name}>
+            <a
+              href={`https://openseo.so/docs/skills/${name}`}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <code>/{name}</code>
+              <span>{blurb}</span>
+              <ArrowUpRightIcon aria-hidden />
+            </a>
+          </li>
+        ))}
+      </ul>
+    </Section>
+  );
+}
+
+const EVERY_APP_SKILLS_COMMAND = "npx skills add every-app/open-seo";
+
+/**
+ * Behind Every App the agent connects to the gateway's MCP address, which
+ * covers every app on it; OpenSEO serves no MCP of its own here. The skills
+ * install on their own.
+ */
+function EveryAppAgentSetup() {
+  const gatewayUrl = useQuery(everyAppAccountQueryOptions()).data?.gatewayUrl;
+  return (
+    <>
+      <Section
+        title="Connect your agent to Every App"
+        description="Every App has one address for your agent, and it covers OpenSEO and your other apps. Connect it once."
+      >
+        {gatewayUrl ? (
+          <Row label="MCP server URL">
+            <div className="o-ws-url">
+              <code>{gatewayUrl}/mcp</code>
               <CopyButton
-                value={mcpUrl}
+                value={`${gatewayUrl}/mcp`}
                 successMessage="MCP URL copied"
-                onCopy={() => captureClientEvent("mcp:setup_url_copy")}
+                label="Copy MCP URL"
+                variant="quiet"
+                iconOnly
               />
             </div>
-            <code className="mt-2 block break-all font-mono text-sm text-base-content">
-              {mcpUrl}
-            </code>
+          </Row>
+        ) : null}
+      </Section>
+
+      <Section
+        title="Install the SEO skills"
+        description="Run this in a terminal to add OpenSEO's skills to your agent. They use OpenSEO through your Every App connection."
+        footer={<CoachTip />}
+      >
+        <Row label="Command">
+          <div className="o-ws-url">
+            <code>{EVERY_APP_SKILLS_COMMAND}</code>
+            <CopyButton
+              value={EVERY_APP_SKILLS_COMMAND}
+              successMessage="Command copied"
+              label="Copy command"
+              variant="quiet"
+              iconOnly
+            />
           </div>
-          <p className="mt-2.5 text-xs text-base-content/55 leading-relaxed">
-            Paste this into any MCP client. This URL points at the OpenSEO
-            instance you are using now, whether hosted, self-hosted, or local.
-            Sign in with OpenSEO when prompted.
-          </p>
-          {isHostedClientAuthMode() ? (
-            <p className="mt-2 text-xs text-base-content/55">
-              For headless or CI setups, use an API key from{" "}
-              <Link className="link link-primary" to="/settings">
-                Settings
-              </Link>{" "}
-              instead of the OAuth login.
-            </p>
-          ) : null}
-        </section>
-
-        <section className="mt-10">
-          <h2 className="text-base font-semibold">Setup guides</h2>
-          <p className="mt-1.5 text-sm text-base-content/70">
-            Pick your agent.
-          </p>
-          <div className="mt-4 divide-y divide-base-300 overflow-hidden rounded-lg border border-base-300 bg-base-200">
-            <Collapsible
-              id="claude-code"
-              title="Claude Code"
-              subtitle="Add with the CLI"
-              icon={<ClaudeIcon className="size-5" />}
-            >
-              <p className="text-sm text-base-content/70">
-                Run this in your terminal:
-              </p>
-              <CodeBlock
-                code={`claude mcp add --transport http --scope user openseo ${mcpUrl}`}
-                onCopy={() =>
-                  captureClientEvent("mcp:setup_command_copy", {
-                    agent: "claude-code",
-                  })
-                }
-              />
-              <p className="text-sm text-base-content/70">
-                Approve the login when prompted.
-              </p>
-            </Collapsible>
-
-            <Collapsible
-              id="claude-desktop"
-              title="Claude Desktop"
-              subtitle="Add a custom connector"
-              icon={<ClaudeIcon className="size-5" />}
-            >
-              <ol className="ml-5 list-decimal space-y-1.5 text-sm text-base-content/70 leading-relaxed">
-                <li>
-                  Open <span className="text-base-content">Settings</span> →{" "}
-                  <span className="text-base-content">Connectors</span>.
-                </li>
-                <li>
-                  Click{" "}
-                  <span className="font-medium text-base-content">
-                    Add custom connector
-                  </span>
-                  .
-                </li>
-                <li>Paste the MCP URL above and click Add.</li>
-                <li>Approve the OpenSEO login when prompted.</li>
-                <li>
-                  Optional: after OpenSEO connects, click{" "}
-                  <span className="font-medium text-base-content">
-                    Configure
-                  </span>
-                  , then choose{" "}
-                  <span className="font-medium text-base-content">
-                    Always Approved
-                  </span>
-                  , except for any tools you want Claude to ask before using.
-                </li>
-              </ol>
-              <p className="text-xs text-base-content/55 leading-relaxed">
-                Requires a Claude Pro, Max, Team, or Enterprise plan.
-              </p>
-            </Collapsible>
-
-            <Collapsible
-              id="codex"
-              title="Codex"
-              subtitle="Add with the CLI"
-              icon={<CodexIcon className="size-5" />}
-            >
-              <p className="text-sm text-base-content/70">
-                Run this in your terminal:
-              </p>
-              <CodeBlock
-                code={`codex mcp add openseo --url ${mcpUrl}`}
-                onCopy={() =>
-                  captureClientEvent("mcp:setup_command_copy", {
-                    agent: "codex",
-                  })
-                }
-              />
-              <p className="text-sm text-base-content/70">
-                Approve the login when prompted.
-              </p>
-            </Collapsible>
-
-            <Collapsible
-              id="codex-desktop"
-              title="Codex Desktop"
-              subtitle="Settings → Integrations & MCP"
-              icon={<CodexIcon className="size-5" />}
-            >
-              <ol className="ml-5 list-decimal space-y-1.5 text-sm text-base-content/70 leading-relaxed">
-                <li>
-                  Open{" "}
-                  <span className="text-base-content">
-                    Settings → Integrations & MCP
-                  </span>
-                  .
-                </li>
-                <li>
-                  Click{" "}
-                  <span className="font-medium text-base-content">
-                    Add your own
-                  </span>
-                  .
-                </li>
-                <li>Paste the MCP URL above.</li>
-                <li>Approve the OpenSEO login when prompted.</li>
-              </ol>
-            </Collapsible>
-          </div>
-        </section>
-
-        <section className="mt-12">
-          <h2 className="text-base font-semibold">OpenSEO Skills</h2>
-          <p className="mt-1.5 text-sm text-base-content/70 leading-relaxed">
-            Skills give Codex and Claude Code reusable SEO workflows that can
-            call your OpenSEO MCP tools when live SERP, keyword, backlink, or
-            domain data is needed.
-          </p>
-          <div className="mt-4 divide-y divide-base-300 overflow-hidden rounded-lg border border-base-300 bg-base-200">
-            <Collapsible
-              id="skills-add"
-              title="Install with skills add"
-              subtitle="Recommended cross-agent installer"
-            >
-              <CodeBlock code={SKILLS_INSTALL} />
-              <p className="text-sm text-base-content/70">
-                You can also auto-accept each OpenSEO skill:
-              </p>
-              <CodeBlock code={ALL_SKILLS_INSTALL} />
-            </Collapsible>
-            <Collapsible
-              id="claude-code-skills"
-              title="Install for Claude Code"
-              subtitle="Target Claude Code only"
-              icon={<ClaudeIcon className="size-5" />}
-            >
-              <CodeBlock code={CLAUDE_CODE_SKILLS_INSTALL} />
-            </Collapsible>
-            <Collapsible
-              id="codex-skills"
-              title="Install for Codex"
-              subtitle="Target OpenAI Codex only"
-              icon={<CodexIcon className="size-5" />}
-            >
-              <CodeBlock code={CODEX_SKILLS_INSTALL} />
-            </Collapsible>
-            <Collapsible
-              id="manual-skills"
-              title="Manual GitHub install"
-              subtitle="Clone the repo and copy the skills"
-            >
-              <CodeBlock code={SKILLS_MANUAL_INSTALL} />
-            </Collapsible>
-          </div>
-          <div className="mt-5">
-            <p className="text-sm text-base-content/70 leading-relaxed">
-              Start with{" "}
-              <span className="font-mono text-base-content">
-                /seo-project-setup
-              </span>
-              . It will ask about your project and save your goals, positioning,
-              and competitors to your project context.
-            </p>
-            <p className="mt-4 text-xs font-medium uppercase tracking-wide text-base-content/50">
-              Available skills
-            </p>
-            <ul className="mt-2 grid gap-1.5 text-sm text-base-content/70 sm:grid-cols-2">
-              {SKILL_NAMES.map((skill) => (
-                <li key={skill} className="flex gap-2">
-                  <span className="text-base-content/35">-</span>
-                  <span>{skill}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </section>
-
-        <section className="mt-12">
-          <h2 className="text-base font-semibold">Available tools</h2>
-          <div className="mt-5">
-            <AvailableTools />
-          </div>
-        </section>
-
-        <section className="mt-12">
-          <h2 className="text-base font-semibold">Sam: AI SEO teammate</h2>
-          <p className="mt-1.5 text-sm text-base-content/70 leading-relaxed">
-            Sam is an experimental content workflow for Claude Code and other
-            coding agents. It combines keyword research, source discovery,
-            drafting, and QA.
-          </p>
-          <a
-            href={SAM_GITHUB_URL}
-            target="_blank"
-            rel="noreferrer"
-            className="mt-3 inline-flex items-center gap-1.5 text-sm font-medium text-base-content transition-colors hover:text-base-content/60"
-          >
-            View Sam on GitHub
-            <ArrowUpRight className="size-3.5" />
-          </a>
-        </section>
-
-        <section className="mt-12">
-          <h2 className="text-base font-semibold">Roadmap</h2>
-          <ul className="mt-4 space-y-3">
-            {[
-              {
-                title: "In-app SEO Research Agent",
-                description:
-                  "Ask questions and run research without leaving OpenSEO",
-              },
-              {
-                title: "Content Assistant",
-                description:
-                  "Generate drafts using saved keywords and business context",
-              },
-            ].map((item) => (
-              <li key={item.title} className="flex gap-2.5 text-sm">
-                <span className="mt-[2px] shrink-0 text-base-content/40">
-                  &mdash;
-                </span>
-                <span className="text-base-content/70">
-                  <span className="font-medium text-base-content">
-                    {item.title}
-                  </span>
-                  <br />
-                  {item.description}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </section>
-
-        <p className="mt-12 text-xs text-base-content/55 leading-relaxed">
-          Have feedback? Reach out on{" "}
-          <a
-            className="link link-primary"
-            href={DISCORD_URL}
-            target="_blank"
-            rel="noreferrer"
-          >
-            Discord
-          </a>{" "}
-          or email{" "}
-          <a className="link link-primary" href={`mailto:${SUPPORT_EMAIL}`}>
-            {SUPPORT_EMAIL}
-          </a>
-          .
-        </p>
-      </div>
-    </div>
+        </Row>
+      </Section>
+    </>
   );
 }

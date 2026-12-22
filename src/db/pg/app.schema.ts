@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- application table declarations */
 import { sql } from "drizzle-orm";
 import {
   bigint,
@@ -9,8 +10,16 @@ import {
   serial,
   text,
   uniqueIndex,
+  primaryKey,
 } from "drizzle-orm/pg-core";
-import { organization, user } from "./better-auth-schema";
+import {
+  RANK_DEVICES,
+  RANK_DEVICE_OPTIONS,
+  RANK_SCHEDULE_INTERVALS,
+} from "@/shared/rank-tracking-options";
+import { WeeklyReportSendStatus } from "@/shared/weekly-report";
+import { invitation, member, organization, user } from "./better-auth-schema";
+import type { AnalyticsProvider } from "@/shared/analytics";
 
 // Timestamps are stored as *text* (same column shape as the SQLite schema).
 // Postgres `timestamptz` would be parsed back into a JS Date by postgres-js
@@ -46,12 +55,113 @@ export const userOnboardingAnswers = pgTable(
     // Console" nudge shown to people who finished onboarding before the GSC
     // step existed. Null = never shown/dismissed.
     gscNudgeDismissedAt: timestampColumn("gsc_nudge_dismissed_at"),
+    // Set the first time SEO Wrapped opens for this user, from the one-time
+    // popup or its page, so the popup never shows again on any project.
+    seoWrappedSeenAt: timestampColumn("seo_wrapped_seen_at"),
+    sidebarNoticeDismissedAt: timestampColumn("sidebar_notice_dismissed_at"),
     createdAt: timestampColumn("created_at").notNull().default(isoNow),
     updatedAt: timestampColumn("updated_at").notNull().default(isoNow),
   },
   (table) => [
     index("user_onboarding_answers_organization_idx").on(table.organizationId),
   ],
+);
+
+// Where a hosted signup came from: whether an AI agent sent them, and the UTM
+// tags (paid ads, AI chat links, shared reports) carried onto the sign-up
+// link. Campaign-level tags only: no click ids or other per-person ad
+// identifiers. One row per hosted signup since this was recorded; older rows
+// exist only for paid-social ads.
+export const userSignupCampaigns = pgTable("user_signup_campaigns", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => user.id, { onDelete: "cascade" }),
+  // Sign-up source, "mcp" or "app". Null on older rows.
+  entry: text("entry"),
+  // Public pages and referring domain carried by the signup link.
+  landingPage: text("landing_page"),
+  lastPage: text("last_page"),
+  referrerDomain: text("referrer_domain"),
+  // The workspace this user founded, also its Autumn customer ID.
+  organizationId: text("organization_id").references(() => organization.id, {
+    onDelete: "set null",
+  }),
+  // Whether an mcp sign-up used a guest account first.
+  wasGuest: boolean("was_guest"),
+  // The agent behind an mcp sign-up, from where its connection sends the code
+  // back: a host (claude.ai, chatgpt.com), "localhost" for a CLI, or a desktop
+  // app's URL scheme (cursor).
+  agent: text("agent"),
+  utmMedium: text("utm_medium"),
+  utmSource: text("utm_source"),
+  utmCampaign: text("utm_campaign"),
+  utmContent: text("utm_content"),
+});
+
+// Historical MCP identities. The original user ID stays retired even
+// if the user was deleted after a claim. Preserve these records.
+export const guestAccounts = pgTable(
+  "guest_accounts",
+  {
+    userId: text("user_id").primaryKey(),
+    ipHash: text("ip_hash").notNull(),
+    slot: integer("slot").notNull().default(0),
+    // Historical only. No cookie can claim a workspace.
+    claimToken: text("claim_token").notNull().unique(),
+    // The agent that made the guest, as in user_signup_campaigns.agent.
+    agent: text("agent"),
+    // The account that claimed the guest. Its old grants stay retired.
+    claimedByUserId: text("claimed_by_user_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("guest_accounts_ip_hash_slot_idx").on(table.ipHash, table.slot),
+  ],
+);
+
+// A self-serve account deletion the user asked for. Sign-in is blocked while
+// the row exists; the daily cron erases the account once deleteAfter passes
+// (src/server/account-deletion). Both timestamps are ISO strings written by
+// the app, so they compare the same way on both dialects.
+export const accountDeletionRequests = pgTable(
+  "account_deletion_requests",
+  {
+    userId: text("user_id")
+      .primaryKey()
+      .references(() => user.id, { onDelete: "cascade" }),
+    requestedAt: text("requested_at").notNull(),
+    deleteAfter: text("delete_after").notNull(),
+  },
+  (table) => [
+    index("account_deletion_requests_delete_after_idx").on(table.deleteAfter),
+  ],
+);
+
+// One row per user per week the weekly report cron handled them, claimed
+// before any work so overlapping ticks never send twice. week_start is the
+// Monday (UTC) of the send, YYYY-MM-DD.
+export const weeklyReportSends = pgTable(
+  "weekly_report_sends",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    weekStart: text("week_start").notNull(),
+    // The project the report was about; null until one is chosen.
+    projectId: text("project_id"),
+    status: text("status", {
+      enum: [
+        WeeklyReportSendStatus.Sending,
+        WeeklyReportSendStatus.Sent,
+        WeeklyReportSendStatus.Skipped,
+        WeeklyReportSendStatus.Failed,
+      ],
+    }).notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.weekStart] })],
 );
 
 // Projects for keyword research
@@ -63,6 +173,8 @@ export const projects = pgTable(
       .notNull()
       .references(() => organization.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
+    // The name AI visibility looks for in answers. Null uses the project name.
+    brandName: text("brand_name"),
     domain: text("domain"),
     // Default DataForSEO location/language for the project, set during
     // onboarding and reused by every project-scoped data call.
@@ -72,6 +184,16 @@ export const projects = pgTable(
     // Soft delete: archived projects are hidden everywhere but their data
     // (keywords, rank tracking, audits) is preserved.
     archivedAt: timestampColumn("archived_at"),
+    // The Prompt Research keywords from AI visibility setup, one
+    // per line, most important first. Null until setup runs.
+    aiResearchKeywords: text("ai_research_keywords"),
+    // The IndexNow key the site hosts at /{key}.txt. Public by design, so it
+    // is stored as plain text. Null until IndexNow is first used.
+    indexnowKey: text("indexnow_key"),
+    // The analytics source the dashboard and agents read when several are
+    // connected. Null, or a provider that is no longer connected, means the
+    // first connected one (AnalyticsConnectionService).
+    analyticsProvider: text("analytics_provider").$type<AnalyticsProvider>(),
   },
   (table) => [
     // Only the auto-created Default/null-domain project is a singleton. This
@@ -88,6 +210,42 @@ export const projects = pgTable(
     // list queries seq-scan. Per-org row counts are small, so the archived/
     // created_at ordering sorts cheaply on top of this single-column lookup.
     index("projects_organization_id_idx").on(table.organizationId),
+  ],
+);
+
+// The projects a "member" teammate can open. Owners and admins open every
+// project in the organization and have no rows here.
+export const memberProjects = pgTable(
+  "member_projects",
+  {
+    memberId: text("member_id")
+      .notNull()
+      .references(() => member.id, { onDelete: "cascade" }),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.memberId, table.projectId] }),
+    index("member_projects_project_idx").on(table.projectId),
+  ],
+);
+
+// The projects a pending "member" invitation grants, copied into
+// member_projects when it is accepted.
+export const invitationProjects = pgTable(
+  "invitation_projects",
+  {
+    invitationId: text("invitation_id")
+      .notNull()
+      .references(() => invitation.id, { onDelete: "cascade" }),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.invitationId, table.projectId] }),
+    index("invitation_projects_project_idx").on(table.projectId),
   ],
 );
 
@@ -207,7 +365,8 @@ export const keywordMetrics = pgTable(
 // Rank Tracking tables
 // ============================================================================
 
-// One configuration per project+domain — defines what domain to track and how
+// One configuration per project+domain+location+language — defines what domain
+// to track and how
 export const rankTrackingConfigs = pgTable(
   "rank_tracking_configs",
   {
@@ -219,13 +378,13 @@ export const rankTrackingConfigs = pgTable(
     locationCode: integer("location_code").notNull().default(2840),
     languageCode: text("language_code").notNull().default("en"),
     devices: text("devices", {
-      enum: ["both", "desktop", "mobile"],
+      enum: RANK_DEVICE_OPTIONS,
     })
       .notNull()
       .default("both"),
     serpDepth: integer("serp_depth").notNull(),
     scheduleInterval: text("schedule_interval", {
-      enum: ["daily", "weekly", "monthly", "manual"],
+      enum: RANK_SCHEDULE_INTERVALS,
     })
       .notNull()
       .default("weekly"),
@@ -243,10 +402,16 @@ export const rankTrackingConfigs = pgTable(
       table.createdAt,
     ),
     uniqueIndex("rank_tracking_configs_national_idx")
-      .on(table.projectId, table.domain, table.locationCode)
+      .on(table.projectId, table.domain, table.locationCode, table.languageCode)
       .where(sql`${table.locationName} IS NULL`),
     uniqueIndex("rank_tracking_configs_local_idx")
-      .on(table.projectId, table.domain, table.locationCode, table.locationName)
+      .on(
+        table.projectId,
+        table.domain,
+        table.locationCode,
+        table.languageCode,
+        table.locationName,
+      )
       .where(sql`${table.locationName} IS NOT NULL`),
   ],
 );
@@ -260,10 +425,17 @@ export const rankTrackingKeywords = pgTable(
       .notNull()
       .references(() => rankTrackingConfigs.id, { onDelete: "cascade" }),
     keyword: text("keyword").notNull(),
+    // Keywords are lowercased on add unless this is set, in which case the
+    // keyword is stored and searched exactly as typed. Google can return a
+    // different SERP for "Nodex" than for "nodex".
+    matchCase: boolean("match_case").notNull().default(false),
     searchVolume: integer("search_volume"),
     keywordDifficulty: integer("keyword_difficulty"),
     cpc: real("cpc"),
     metricsFetchedAt: timestampColumn("metrics_fetched_at"),
+    // Set when a user pins the keyword to the top of the tracker's table.
+    // Pins are shared by everyone in the project.
+    pinnedAt: timestampColumn("pinned_at"),
     createdAt: timestampColumn("created_at").notNull().default(isoNow),
   },
   (table) => [
@@ -323,7 +495,7 @@ export const rankSnapshots = pgTable(
     // see past position data for deleted keywords.
     trackingKeywordId: text("tracking_keyword_id").notNull(),
     keyword: text("keyword").notNull(),
-    device: text("device", { enum: ["desktop", "mobile"] }).notNull(),
+    device: text("device", { enum: RANK_DEVICES }).notNull(),
     position: integer("position"), // null = not found in top 20
     url: text("url"),
     serpFeatures: text("serp_features"), // JSON array of feature type strings
@@ -357,33 +529,37 @@ export const organizationActivationState = pgTable(
       .references(() => organization.id, { onDelete: "cascade" }),
     firstMcpAuthorizedAt: timestampColumn("first_mcp_authorized_at"),
     firstMcpToolCallAt: timestampColumn("first_mcp_tool_call_at"),
+    // When the owner was invited to review OpenSEO on Trustpilot (hosted).
+    trustpilotInvitedAt: timestampColumn("trustpilot_invited_at"),
     updatedAt: timestampColumn("updated_at").notNull().default(isoNow),
   },
 );
 
 // Per-project state for the dashboard's onboarding checklist. Most steps
-// complete via real product state (projects.domain, gsc_connections, MCP
-// activation); the competitor step completes on click-through.
+// complete via real product state (audits, teammates, MCP activation). The
+// competitor and keyword steps record the first domain overview or keyword
+// research run on the project, from the app or an agent; the column names
+// predate that. The checklist counts a step done on any of the workspace's
+// projects.
 export const projectActivationState = pgTable("project_activation_state", {
   projectId: text("project_id")
     .primaryKey()
     .references(() => projects.id, { onDelete: "cascade" }),
-  competitorStepClickedAt: timestampColumn("competitor_step_clicked_at"),
+  competitorResearchedAt: timestampColumn("competitor_step_clicked_at"),
+  keywordResearchedAt: timestampColumn("keyword_step_clicked_at"),
   // "I already connected" on the MCP card: hides the card for this project
   // without faking the org-level first-tool-call milestone, which stays
   // truthful and self-heals when a real external call lands.
   mcpCardDismissedAt: timestampColumn("mcp_card_dismissed_at"),
-  // Optional integration pitch: hiding it from the dashboard does not remove
-  // the GA4 connection controls from Project Settings.
-  ga4CardDismissedAt: timestampColumn("ga4_card_dismissed_at"),
+  // "I use something else" on the dashboard's Analytics card. Hiding the card
+  // does not remove the analytics controls from Project Settings. The column
+  // keeps its name from when the card offered only GA4.
+  analyticsCardDismissedAt: timestampColumn("ga4_card_dismissed_at"),
   updatedAt: timestampColumn("updated_at").notNull().default(isoNow),
 });
 
-// Point-in-time backlink profile summaries for the project's own domain,
-// written by the dashboard's visit-triggered refresh. DataForSEO's summary
-// already carries new/lost counts, so one snapshot renders a full card;
-// rows accumulate into history for future trend views. The domain is stored
-// per row so a later project-domain change doesn't rewrite history.
+// Retained backlink profile history. The dashboard no longer writes snapshots.
+// Each row keeps its original domain when the project website changes.
 export const backlinkSnapshots = pgTable(
   "backlink_snapshots",
   {
@@ -409,3 +585,55 @@ export const backlinkSnapshots = pgTable(
     ),
   ],
 );
+
+// Personal checklist preferences; completion remains derived from product state.
+export const dashboardStepDismissals = pgTable(
+  "dashboard_step_dismissals",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    step: text("step").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.projectId, table.step] }),
+    index("dashboard_step_dismissals_project_idx").on(table.projectId),
+  ],
+);
+
+// Crawler-access credentials for one host (currently only Shopify's
+// domain-scoped crawler signature). Stored on the project (website) it was
+// added for; an audit looks across the organization's projects, so a second
+// project auditing the same store still picks it up. The signature values are
+// encrypted, and never returned to the client.
+export const crawlerCredentials = pgTable(
+  "crawler_credentials",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    // Normalized lowercase hostname, e.g. "www.store.com".
+    host: text("host").notNull(),
+    provider: text("provider", { enum: ["shopify"] }).notNull(),
+    signatureInput: text("signature_input").notNull(),
+    signature: text("signature").notNull(),
+    // Parsed from the RFC 9421 `expires=` parameter when present; null when
+    // the signature input carries no expiry.
+    expiresAt: timestampColumn("expires_at"),
+    createdByUserId: text("created_by_user_id"),
+    createdAt: timestampColumn("created_at").notNull().default(isoNow),
+  },
+  (table) => [
+    uniqueIndex("crawler_credentials_project_host_idx").on(
+      table.projectId,
+      table.host,
+    ),
+  ],
+);
+
+// Cross-request refresh claims survive Worker instances and prevent duplicate spend.
+export { dataRefreshClaims } from "./dashboard.schema";

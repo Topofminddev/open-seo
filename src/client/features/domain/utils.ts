@@ -4,6 +4,7 @@ import type {
   PageRow,
   SortOrder,
 } from "@/client/features/domain/types";
+import { fromUsd, type Money } from "@/client/lib/money";
 import { parseResearchTarget } from "@/shared/researchScope";
 
 export function toSortMode(value: string | null): DomainSortMode | undefined {
@@ -61,27 +62,9 @@ export function getResearchInputPath(input: string): string {
   return parsed.ok ? parsed.target.path : "";
 }
 
-export function formatNumber(value: number | null | undefined) {
-  if (value == null) return "-";
-  return new Intl.NumberFormat().format(value);
-}
-
-export function formatRounded(value: number | null | undefined) {
-  if (value == null) return "-";
-  return new Intl.NumberFormat().format(Math.round(value));
-}
-
-export function formatMetric(
-  value: number | null | undefined,
-  hasData: boolean | undefined,
-) {
-  if (!hasData) return "Not enough data";
-  return formatRounded(value);
-}
-
 type ExportTable = { headers: string[]; rows: (string | number | null)[][] };
 
-export function keywordsToTable(rows: KeywordRow[]): ExportTable {
+export function keywordsToTable(rows: KeywordRow[], money: Money): ExportTable {
   return {
     headers: ["Keyword", "Rank", "Volume", "Traffic", "CPC", "URL", "Score"],
     rows: rows.map((row) => [
@@ -89,7 +72,7 @@ export function keywordsToTable(rows: KeywordRow[]): ExportTable {
       row.position,
       row.searchVolume,
       row.traffic,
-      row.cpc,
+      row.cpc == null ? null : fromUsd(row.cpc, money),
       row.url ?? row.relativeUrl,
       row.keywordDifficulty,
     ]),

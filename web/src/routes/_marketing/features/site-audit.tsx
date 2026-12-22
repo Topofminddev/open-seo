@@ -8,11 +8,10 @@ const page = featurePages.siteAudit;
 export const Route = createFileRoute("/_marketing/features/site-audit")({
   head: () =>
     buildPageSeo({
-      title: "SEO Audit Tool",
-      description: page.description,
+      title: "Open Source SEO Audit Tool for Technical Audits",
+      description: page.seoDescription ?? page.description,
       path: "/features/site-audit",
       titleSuffix: "OpenSEO",
-      imageAlt: page.imageAlt,
     }),
   component: () => <FeaturePageTemplate page={page} />,
 });

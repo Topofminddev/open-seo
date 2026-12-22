@@ -1,4 +1,4 @@
-import { buildCsv, type CsvValue } from "@/client/lib/csv";
+import type { CsvValue } from "@/client/lib/csv";
 import type { CategoryTab, LighthouseIssue } from "./types";
 
 const ISSUE_HEADERS = [
@@ -34,9 +34,6 @@ export function issuesToTable(issues: LighthouseIssue[]) {
 export function categoryLabel(category: CategoryTab) {
   if (category === "best-practices") return "Best practices";
   if (category === "all") return "All";
+  if (category === "seo") return "SEO";
   return `${category.charAt(0).toUpperCase()}${category.slice(1)}`;
-}
-
-export function issuesToCsv(issues: LighthouseIssue[]) {
-  return buildCsv(ISSUE_HEADERS, issuesToRows(issues));
 }

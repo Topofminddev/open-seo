@@ -22,7 +22,7 @@ export function mapBacklinksRows(rows: BacklinksItem[]) {
     pageFromRank: item.page_from_rank ?? null,
     spamScore: item.backlink_spam_score ?? item.backlinks_spam_score ?? null,
     firstSeen: item.first_seen ?? null,
-    lastSeen: item.lost_date ?? item.last_visited ?? null,
+    lastSeen: item.lost_date ?? item.last_seen ?? item.last_visited ?? null,
     isLost: item.is_lost ?? Boolean(item.lost_date),
     isBroken: item.is_broken ?? false,
     linksCount: item.links_count ?? null,
@@ -57,14 +57,27 @@ export function buildPageResult<TRow>(
   offset: number,
   data: { rows: TRow[]; totalCount: number | null },
 ) {
+  const shortPage = data.rows.length < input.pageSize;
   const hasMore =
-    data.totalCount != null
+    !shortPage &&
+    (data.totalCount != null
       ? offset + data.rows.length < data.totalCount
-      : data.rows.length === input.pageSize;
+      : true);
+  // DataForSEO's total_count can overshoot the actual rows in grouped modes
+  // (e.g. one_per_domain). Once a short page reaches the real end, report that
+  // exact count instead of an unreachable total; keep the provider's count on
+  // an empty page past page 1 where the true end wasn't observed.
+  const observedEnd = shortPage && (data.rows.length > 0 || offset === 0);
+  const totalCount =
+    observedEnd &&
+    data.totalCount != null &&
+    data.totalCount > offset + data.rows.length
+      ? offset + data.rows.length
+      : data.totalCount;
 
   return {
     rows: data.rows,
-    totalCount: data.totalCount,
+    totalCount,
     hasMore,
     page: input.page,
     pageSize: input.pageSize,

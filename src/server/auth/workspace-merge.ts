@@ -1,11 +1,13 @@
 import { env } from "cloudflare:workers";
 import { and, eq, inArray, isNull, like } from "drizzle-orm";
+import { firstBy, identity } from "remeda";
 import { db } from "@/db";
 import { runBatch } from "@/db/runBatch";
 import { getAuthMode } from "@/lib/auth-mode";
 import { AppError } from "@/server/lib/errors";
 import {
   ga4Connections,
+  analyticsKeyConnections,
   gscConnections,
   organization,
   organizationActivationState,
@@ -18,8 +20,10 @@ import { SHARED_WORKSPACE_ORGANIZATION_ID } from "./delegated-organization";
 // chronological for these).
 function earliest(values: (string | null)[]) {
   return (
-    values.filter((value): value is string => value !== null).toSorted()[0] ??
-    null
+    firstBy(
+      values.filter((value): value is string => value !== null),
+      identity(),
+    ) ?? null
   );
 }
 
@@ -134,6 +138,10 @@ async function mergeLegacyWorkspaces() {
       .update(ga4Connections)
       .set(repointToShared)
       .where(inArray(ga4Connections.organizationId, legacyIds)),
+    tx
+      .update(analyticsKeyConnections)
+      .set(repointToShared)
+      .where(inArray(analyticsKeyConnections.organizationId, legacyIds)),
     ...(activationRows.length > 0
       ? [
           tx

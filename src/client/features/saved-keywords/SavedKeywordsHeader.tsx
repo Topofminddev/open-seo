@@ -1,117 +1,99 @@
+import { useState } from "react";
+import { ArrowClockwiseIcon, UploadSimpleIcon } from "@phosphor-icons/react";
 import {
-  ChevronDown,
-  Download,
-  FileDown,
-  Loader2,
-  RefreshCw,
-  Sheet,
-} from "lucide-react";
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/client/components/ui/dialog";
+import { fmtInt, Spinner } from "@/client/components/optic";
 
-export function SavedKeywordsHeader({
-  totalCount,
-  exporting,
-  metricsRefreshing,
-  onExportCsv,
-  onExportSheets,
+/**
+ * The page's own actions: bring in a list, or refresh every keyword's numbers
+ * (paid, so it asks first).
+ */
+export function SavedKeywordsHeadActions({
+  total,
+  refreshing,
+  onImport,
   onRefreshMetrics,
 }: {
-  totalCount: number;
-  exporting: "csv" | "sheets" | null;
-  metricsRefreshing: boolean;
-  onExportCsv: () => void;
-  onExportSheets: () => void;
+  /** Every saved keyword in the project; null while it loads. */
+  total: number | null;
+  refreshing: boolean;
+  onImport: () => void;
   onRefreshMetrics: () => void;
 }) {
-  const disabled = totalCount === 0 || exporting != null;
-
+  const [confirming, setConfirming] = useState(false);
   return (
-    <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-      <div>
-        <h1 className="text-2xl font-semibold">Saved Keywords</h1>
-        <p className="text-sm text-base-content/70">
-          Save keyword ideas from research, organize them with tags, and revisit
-          when you&apos;re ready to act.
-        </p>
-      </div>
-
-      <div className="flex items-center gap-2">
-        <div className="dropdown dropdown-end">
-          <button
-            type="button"
-            tabIndex={0}
-            disabled={disabled || metricsRefreshing}
-            aria-haspopup="menu"
-            className={`btn btn-ghost btn-sm gap-1.5 ${disabled || metricsRefreshing ? "btn-disabled" : ""}`}
-          >
-            <RefreshCw
-              className={`size-4 ${metricsRefreshing ? "animate-spin" : ""}`}
-            />
-            {metricsRefreshing ? "Updating..." : "Actions"}
-            <ChevronDown className="size-3 opacity-60" />
-          </button>
-          <ul
-            tabIndex={0}
-            role="menu"
-            className="dropdown-content menu z-10 w-64 rounded-box border border-base-300 bg-base-100 p-2 shadow-lg"
-          >
-            <li>
-              <button
-                type="button"
-                onClick={onRefreshMetrics}
-                disabled={disabled || metricsRefreshing}
-              >
-                <RefreshCw className="size-4" />
-                <span className="flex flex-col items-start">
-                  <span>Update keyword stats</span>
-                  <span className="text-xs text-base-content/50">
-                    Volume, difficulty &amp; CPC
-                  </span>
-                </span>
-              </button>
-            </li>
-          </ul>
-        </div>
-
-        <div className="dropdown dropdown-end">
-          <button
-            type="button"
-            tabIndex={0}
-            disabled={disabled}
-            aria-haspopup="menu"
-            className={`btn btn-ghost btn-sm gap-1.5 ${disabled ? "btn-disabled" : ""}`}
-          >
-            {exporting != null ? (
-              <Loader2 className="size-4 animate-spin" />
-            ) : (
-              <Download className="size-4" />
-            )}
-            Export
-            <ChevronDown className="size-3 opacity-60" />
-          </button>
-          <ul
-            tabIndex={0}
-            role="menu"
-            className="dropdown-content menu z-10 w-56 rounded-box border border-base-300 bg-base-100 p-2 shadow-lg"
-          >
-            <li>
-              <button
-                type="button"
-                onClick={onExportSheets}
-                disabled={disabled}
-              >
-                <Sheet className="size-4" />
-                Export to Sheets
-              </button>
-            </li>
-            <li>
-              <button type="button" onClick={onExportCsv} disabled={disabled}>
-                <FileDown className="size-4" />
-                Export CSV
-              </button>
-            </li>
-          </ul>
-        </div>
-      </div>
-    </div>
+    <>
+      <button
+        type="button"
+        className="o-btn o-btn-quiet o-sm"
+        onClick={onImport}
+      >
+        <UploadSimpleIcon aria-hidden />
+        Import
+      </button>
+      <button
+        type="button"
+        className="o-btn o-btn-quiet o-sm"
+        title={
+          refreshing
+            ? "Updating stats…"
+            : "Fetch new volume, difficulty and CPC for every saved keyword"
+        }
+        // Busy, not disabled: the spinner stays at full strength.
+        aria-busy={refreshing}
+        disabled={total === null}
+        onClick={() => {
+          if (!refreshing) setConfirming(true);
+        }}
+      >
+        {refreshing ? (
+          <Spinner size="xs" />
+        ) : (
+          <ArrowClockwiseIcon aria-hidden />
+        )}
+        Update stats
+      </button>
+      <Dialog open={confirming} onOpenChange={setConfirming}>
+        <DialogContent
+          className="o-area-saved-keywords o-sk-dialog gap-0 p-0 sm:max-w-md"
+          showCloseButton={false}
+        >
+          <div className="o-sk-dialog-head">
+            <DialogTitle className="o-sk-dialog-title">
+              Update stats for {fmtInt(total ?? 0)}{" "}
+              {total === 1 ? "keyword" : "keywords"}?
+            </DialogTitle>
+            <DialogDescription className="o-dialog-body">
+              Volume, difficulty and CPC are fetched again for every saved
+              keyword in this project, including any the filters hide. Each
+              keyword uses credits.
+            </DialogDescription>
+          </div>
+          <div className="o-dialog-actions o-sk-dialog-foot">
+            <button
+              type="button"
+              className="o-btn o-btn-quiet"
+              onClick={() => setConfirming(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="o-btn o-btn-primary"
+              onClick={() => {
+                setConfirming(false);
+                onRefreshMetrics();
+              }}
+            >
+              Update stats
+            </button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

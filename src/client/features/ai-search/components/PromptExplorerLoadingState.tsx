@@ -1,32 +1,75 @@
-type Props = {
-  modelCount: number;
-};
+import { formatModelLabel } from "@/shared/prompt-explorer-labels";
+import type { PromptExplorerModel } from "@/types/schemas/ai-search";
+import { Comparison } from "./PromptExplorerResults";
+import { ModelIcon } from "./marks";
 
-export function PromptExplorerLoadingState({ modelCount }: Props) {
-  const count = Math.max(1, modelCount);
+const LINE_WIDTHS = ["92%", "100%", "84%", "96%", "71%", "88%", "64%"];
+const SOURCE_WIDTHS = [70, 54, 78, 62, 48, 66];
+
+/**
+ * While the models answer, the comparison and the reader keep their shape and
+ * the models on their way are named.
+ */
+export function PromptExplorerLoadingState({
+  models,
+  brand,
+}: {
+  models: PromptExplorerModel[];
+  brand: string;
+}) {
   return (
-    <div className="space-y-5" aria-busy>
-      {Array.from({ length: count }).map((_, index) => (
-        <article
-          key={index}
-          className="overflow-hidden rounded-r-lg border border-base-300 border-l-4 border-l-base-300 bg-base-100"
-        >
-          <header className="flex items-center justify-between border-b border-base-200 bg-base-200/40 px-5 py-3">
-            <div className="flex items-center gap-2">
-              <div className="skeleton size-2 rounded-full" />
-              <div className="skeleton h-4 w-20" />
-              <div className="skeleton h-3 w-32" />
-            </div>
-            <div className="skeleton h-3 w-16" />
-          </header>
-          <div className="space-y-2 px-5 py-5">
-            <div className="skeleton h-3 w-full" />
-            <div className="skeleton h-3 w-11/12" />
-            <div className="skeleton h-3 w-10/12" />
-            <div className="skeleton h-3 w-9/12" />
+    <>
+      <p className="o-sr" role="status">
+        Asking{" "}
+        {models.length === 1
+          ? formatModelLabel(models[0])
+          : `${models.length} models`}
+      </p>
+      {models.length > 1 ? (
+        <Comparison
+          brand={brand}
+          finished={0}
+          rows={models.map((model) => ({ model, status: "pending" }))}
+        />
+      ) : null}
+      <section
+        className="o-panel pe-reader o-thick o-cast"
+        aria-busy
+        aria-label="Answer"
+      >
+        <div className="pe-reader-main">
+          {models.length > 1 ? (
+            <header className="pe-reader-head" aria-hidden>
+              <span className="o-ghost" style={{ width: 160, height: 14 }} />
+            </header>
+          ) : (
+            <header className="pe-reader-head">
+              <ModelIcon k={models[0] ?? "chat_gpt"} />
+              <h2>{formatModelLabel(models[0] ?? "chat_gpt")}</h2>
+            </header>
+          )}
+          <div className="pe-ghost-lines" aria-hidden>
+            {LINE_WIDTHS.map((width, index) => (
+              <span key={index} className="o-ghost" style={{ width }} />
+            ))}
           </div>
-        </article>
-      ))}
-    </div>
+        </div>
+        <div className="pe-reader-side" aria-hidden>
+          <div className="o-sub-head">
+            <span className="o-ghost" style={{ width: 72 }} />
+          </div>
+          {SOURCE_WIDTHS.map((width, index) => (
+            <div key={index} className="o-serp-ghost">
+              <span
+                className="o-ghost"
+                style={{ width: 12, marginLeft: "auto" }}
+              />
+              <span className="o-ghost" style={{ width: 16, height: 16 }} />
+              <span className="o-ghost" style={{ width: `${width}%` }} />
+            </div>
+          ))}
+        </div>
+      </section>
+    </>
   );
 }

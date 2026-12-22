@@ -1,358 +1,388 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import {
-  keepPreviousData,
-  queryOptions,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
-import { Download, Loader2, Sheet } from "lucide-react";
-import { toast } from "sonner";
-import { TableExportMenu } from "@/client/components/table/TableBulkActionBar";
-import { TablePagination } from "@/client/components/table/TablePagination";
-import { SearchConsoleConnectionCard } from "@/client/features/gsc/SearchConsoleConnectionCard";
-import { SearchPerformanceLoadingState } from "@/client/features/search-performance/SearchPerformanceLoadingState";
+  PageFrame,
+  ResultPreview,
+  PageHead,
+  usePageShortcuts,
+} from "@/client/components/optic";
+import { GoogleGlyph } from "@/client/features/gsc/GoogleGlyph";
 import {
-  DimensionTable,
-  exportDimensionRows,
-  exportStriking,
-  StrikingDistanceTable,
-  TabButton,
-  TotalsCards,
-  type ExportTarget,
-  type Tab,
-} from "@/client/features/search-performance/SearchPerformanceParts";
-import { getStandardErrorMessage } from "@/client/lib/error-messages";
-import {
-  exportSearchPerformanceTable,
-  getSearchPerformanceReport,
-  getSearchPerformanceTable,
-} from "@/serverFunctions/searchPerformance";
-import {
-  GSC_DEVICES,
+  effectiveSearchScope,
+  isDefaultOpportunityPositionRange,
+  resolveOpportunityPositionRange,
   SEARCH_PERFORMANCE_DEFAULT_PAGE_SIZE,
-  SEARCH_PERFORMANCE_PAGE_SIZES,
-  SEARCH_PERFORMANCE_RANGES,
-  type SearchPerformanceDateRange,
-  type SearchPerformanceDevice,
-  type SearchPerformanceTableDimension,
+  SEARCH_PERFORMANCE_TABS,
+  searchSupportsPosition,
+  searchSupportsQueries,
+  type OpportunityPositionRange,
+  type SearchPerformanceSearch,
+  type SearchPerformanceTab,
 } from "@/types/schemas/search-performance";
+import { useExportSearchPerformance } from "./actions";
+import { ConnectSearchConsole } from "./Connect";
+import { DetailDrawer } from "./DetailDrawer";
+import { Performance } from "./Performance";
+import { formatPeriod } from "./chartMath";
+import { Results } from "./Results";
+import { filterCount, RANGE_LABELS, ScopeBar } from "./ScopeBar";
+import {
+  useReportFilters,
+  useSearchPerformanceQueries,
+  type DetailSelection,
+} from "./searchPerformanceQueries";
+import { LoadingPanels, NoData, ReportError } from "./States";
+import { OpportunityDock } from "./OpportunityDock";
+import { WhatMoved } from "./WhatMoved";
 
-const RANGE_LABELS: Record<SearchPerformanceDateRange, string> = {
-  last_7_days: "Last 7 days",
-  last_28_days: "Last 28 days",
-  last_3_months: "Last 3 months",
-};
-const RANGE_OPTIONS = SEARCH_PERFORMANCE_RANGES.map((value) => ({
-  value,
-  label: RANGE_LABELS[value],
-}));
-
-const DEVICE_LABELS: Record<SearchPerformanceDevice, string> = {
-  DESKTOP: "Desktop",
-  MOBILE: "Mobile",
-  TABLET: "Tablet",
-};
-const DEVICE_OPTIONS = GSC_DEVICES.map((value) => ({
-  value,
-  label: DEVICE_LABELS[value],
-}));
-
-// Sentinel for "no filter" in the selects; never sent to the server.
-const ALL = "ALL";
-
-function isDateRange(value: string): value is SearchPerformanceDateRange {
-  return SEARCH_PERFORMANCE_RANGES.some((option) => option === value);
+/** "acme.com" for "sc-domain:acme.com" or "https://www.acme.com/", or a
+ *  formatted platform label such as "YouTube · @handle". */
+function propertyLabel(property: string) {
+  return property
+    .replace(/^sc-domain:/, "")
+    .replace(/^sc-creator-profile:/, "")
+    .replace(/^https?:\/\//, "")
+    .replace(/\/$/, "");
 }
 
-function isDevice(value: string): value is SearchPerformanceDevice {
-  return GSC_DEVICES.some((option) => option === value);
-}
-
-function tabDimension(tab: Tab): SearchPerformanceTableDimension {
-  return tab === "pages" ? "page" : "query";
-}
-
-type FilterInput = {
-  dateRange: SearchPerformanceDateRange;
-  device?: SearchPerformanceDevice;
-  country?: string;
-};
-
-// The server filter payload: drop device/country when set to the "ALL" sentinel.
-function buildFilterInput(
-  range: SearchPerformanceDateRange,
-  device: SearchPerformanceDevice | typeof ALL,
-  country: string,
-): FilterInput {
-  return {
-    dateRange: range,
-    ...(device === ALL ? {} : { device }),
-    ...(country === ALL ? {} : { country }),
-  };
-}
-
-// Single source for the paginated table query, shared by the live query and the
-// warm-on-connect prefetch so their key + fn can never drift apart.
-function tableQueryOptions(
-  projectId: string,
-  dimension: SearchPerformanceTableDimension,
-  page: number,
-  pageSize: number,
-  filterInput: FilterInput,
-) {
-  return queryOptions({
-    queryKey: [
-      "searchPerformanceTable",
-      projectId,
-      dimension,
-      page,
-      pageSize,
-      filterInput,
-    ],
-    queryFn: () =>
-      getSearchPerformanceTable({
-        data: { projectId, dimension, page, pageSize, ...filterInput },
-      }),
-  });
-}
-
-export function SearchPerformancePage({ projectId }: { projectId: string }) {
-  const queryClient = useQueryClient();
-  const [range, setRange] =
-    useState<SearchPerformanceDateRange>("last_28_days");
-  const [device, setDevice] = useState<SearchPerformanceDevice | typeof ALL>(
-    ALL,
-  );
-  const [country, setCountry] = useState<string>(ALL);
-  const [tab, setTab] = useState<Tab>("striking");
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState<number>(
-    SEARCH_PERFORMANCE_DEFAULT_PAGE_SIZE,
-  );
-
-  // Any change to the query set (tab, filters, page size) restarts at page 1.
-  useEffect(() => {
-    setPage(1);
-  }, [tab, range, device, country, pageSize]);
-
-  const filterInput = buildFilterInput(range, device, country);
-
-  const reportQuery = useQuery({
-    queryKey: ["searchPerformance", projectId, range, device, country],
-    queryFn: () =>
-      getSearchPerformanceReport({ data: { projectId, ...filterInput } }),
-    placeholderData: keepPreviousData,
-  });
-  const report = reportQuery.data;
-
-  const isTableTab = tab === "queries" || tab === "pages";
-  const dimension = tabDimension(tab);
-  const tableQuery = useQuery({
-    ...tableQueryOptions(projectId, dimension, page, pageSize, filterInput),
-    enabled: report?.connected === true && isTableTab,
-    placeholderData: keepPreviousData,
-  });
-  const tableData = tableQuery.data;
-  const tableRows = tableData?.connected ? tableData.rows : [];
-  const hasNextPage = tableData?.connected ? tableData.hasNextPage : false;
-
-  // Warm the Queries tab (first page) as soon as the report connects so the tab
-  // opens instantly instead of showing a spinner. Free first-party GSC data.
-  useEffect(() => {
-    if (report?.connected !== true) return;
-    void queryClient.prefetchQuery(
-      tableQueryOptions(
-        projectId,
-        "query",
-        1,
-        SEARCH_PERFORMANCE_DEFAULT_PAGE_SIZE,
-        buildFilterInput(range, device, country),
-      ),
-    );
-  }, [report?.connected, projectId, range, device, country, queryClient]);
-
-  const handleExport = async (target: ExportTarget) => {
-    if (!report?.connected) return;
-    try {
-      if (tab === "striking") {
-        exportStriking(report, target);
-        return;
-      }
-      const data = await exportSearchPerformanceTable({
-        data: { projectId, dimension, ...filterInput },
-      });
-      exportDimensionRows(dimension, data.rows, report.range, target);
-    } catch (error) {
-      toast.error(getStandardErrorMessage(error, "Export failed"));
-    }
-  };
-
+function PropertyLink({
+  projectId,
+  property,
+  title,
+}: {
+  projectId: string;
+  property: string;
+  title: string | null;
+}) {
   return (
-    <div className="px-4 py-4 pb-24 overflow-auto md:px-6 md:py-6 md:pb-8">
-      <div className="mx-auto max-w-7xl space-y-4">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-          <div>
-            <h1 className="text-2xl font-semibold">Search Performance</h1>
-            <p className="text-sm text-base-content/70">
-              See your site&apos;s clicks, impressions, CTR, and position from
-              Google Search Console.
-            </p>
-          </div>
-          {report?.connected ? (
-            <Link
-              to="/p/$projectId/settings/integrations"
-              params={{ projectId }}
-              className="link link-hover shrink-0 self-start text-sm font-medium text-base-content/60 transition-colors hover:text-base-content sm:mt-1"
-            >
-              Change property
-            </Link>
-          ) : null}
-        </div>
+    <Link
+      className="o-btn o-btn-quiet o-sm sp-property"
+      to="/p/$projectId/settings/integrations"
+      params={{ projectId }}
+      title={`${title ?? property}: change the Search Console property`}
+    >
+      <GoogleGlyph className="sp-glyph" />
+      <span className="sp-property-name">{propertyLabel(property)}</span>
+      <span className="sp-property-change">Change</span>
+    </Link>
+  );
+}
 
-        {reportQuery.isPending ? (
-          <SearchPerformanceLoadingState />
-        ) : reportQuery.isError ? (
-          <div className="alert alert-error">
-            <span className="text-sm">
-              {getStandardErrorMessage(reportQuery.error)}
-            </span>
-          </div>
-        ) : !report?.connected ? (
-          <div className="max-w-2xl">
-            <SearchConsoleConnectionCard projectId={projectId} />
-          </div>
-        ) : (
-          <>
-            <TotalsCards report={report} />
-            <div className="overflow-hidden rounded-xl border border-base-300 bg-base-100">
-              <div className="flex flex-col gap-3 border-b border-base-300 px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
-                <div role="tablist" className="tabs tabs-border w-fit">
-                  <TabButton
-                    active={tab === "striking"}
-                    onClick={() => setTab("striking")}
-                    label={`Striking distance (${report.strikingDistance.length})`}
-                  />
-                  <TabButton
-                    active={tab === "queries"}
-                    onClick={() => setTab("queries")}
-                    label="Queries"
-                  />
-                  <TabButton
-                    active={tab === "pages"}
-                    onClick={() => setTab("pages")}
-                    label="Pages"
-                  />
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  {reportQuery.isFetching && !reportQuery.isPending ? (
-                    <Loader2 className="size-4 animate-spin text-base-content/40" />
-                  ) : null}
-                  <select
-                    className="select select-bordered select-sm w-36"
-                    value={device}
-                    onChange={(event) => {
-                      setDevice(
-                        isDevice(event.target.value) ? event.target.value : ALL,
-                      );
-                    }}
-                    aria-label="Device filter"
-                  >
-                    <option value={ALL}>All devices</option>
-                    {DEVICE_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    className="select select-bordered select-sm w-36"
-                    value={country}
-                    onChange={(event) => setCountry(event.target.value)}
-                    aria-label="Country filter"
-                  >
-                    <option value={ALL}>All countries</option>
-                    {report.countries.map((row) => (
-                      <option key={row.key} value={row.key}>
-                        {row.key.toUpperCase()}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    className="select select-bordered select-sm w-36"
-                    value={range}
-                    onChange={(event) => {
-                      if (isDateRange(event.target.value)) {
-                        setRange(event.target.value);
-                      }
-                    }}
-                    aria-label="Date range"
-                  >
-                    {RANGE_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                  <TableExportMenu
-                    buttonClassName="btn btn-ghost btn-sm gap-1"
-                    actions={[
-                      {
-                        label: "Export to Sheets",
-                        icon: <Sheet className="size-4" />,
-                        onClick: () => void handleExport("sheets"),
-                      },
-                      {
-                        label: "Download CSV",
-                        icon: <Download className="size-4" />,
-                        onClick: () => void handleExport("csv"),
-                      },
-                    ]}
-                  />
-                </div>
-              </div>
+/**
+ * GSC Insights in the Optic finish: the four numbers against the previous
+ * period and their daily chart, what moved, then where to act (Opportunities)
+ * and the full Queries and Pages tables. The date range, scope and filters
+ * stick in a glass bar above it all; a row opens its own numbers in a drawer.
+ */
+export function SearchPerformancePage({
+  projectId,
+  search,
+  onSearchChange,
+}: {
+  projectId: string;
+  search: SearchPerformanceSearch;
+  onSearchChange: (update: Partial<SearchPerformanceSearch>) => void;
+}) {
+  const type = search.type ?? "web";
+  const scope = effectiveSearchScope(type, search.scope);
+  const hasQueries = searchSupportsQueries(type, scope);
+  const showPosition = searchSupportsPosition(type, scope);
+  const isGenerativeAi = scope === "generativeAi";
+  const tab: SearchPerformanceTab = hasQueries
+    ? (search.tab ?? "striking")
+    : "pages";
+  const page = search.page ?? 1;
+  const pageSize = search.size ?? SEARCH_PERFORMANCE_DEFAULT_PAGE_SIZE;
+  const { minPos, maxPos } = search;
+  const filterInput = useReportFilters(search);
+  const positionRange = useMemo(
+    () =>
+      resolveOpportunityPositionRange({
+        minPosition: minPos,
+        maxPosition: maxPos,
+      }),
+    [minPos, maxPos],
+  );
+  const filtered = filterCount(search) > 0;
+  // The query or page whose details are open in the drawer.
+  const [detail, setDetail] = useState<DetailSelection | null>(null);
+  // Selected opportunities, by query.
+  const [picked, setPicked] = useState<Set<string>>(() => new Set());
 
-              {tab === "striking" ? (
-                <StrikingDistanceTable
+  // A selection belongs to the list it was made in.
+  useEffect(() => {
+    setPicked(new Set());
+  }, [filterInput, positionRange]);
+
+  // Views without queries can't load a query detail drawer.
+  useEffect(() => {
+    if (!hasQueries && detail?.dimension === "query") {
+      setDetail(null);
+    }
+  }, [hasQueries, detail]);
+
+  usePageShortcuts({
+    f: () =>
+      document
+        .querySelector<HTMLButtonElement>(".sp-scope [data-filter-trigger]")
+        ?.click(),
+  });
+
+  const dimension = tab === "pages" ? "page" : "query";
+  const {
+    connectionQuery,
+    reportQuery,
+    connected,
+    notConnected,
+    opportunitiesQuery,
+    firstRows,
+    tableQuery,
+  } = useSearchPerformanceQueries({
+    projectId,
+    filterInput,
+    positionRange,
+    hasQueries,
+    tab,
+    dimension,
+    page,
+    pageSize,
+  });
+  const stale = reportQuery.isPlaceholderData;
+
+  const opportunitiesData = opportunitiesQuery.data?.connected
+    ? opportunitiesQuery.data
+    : null;
+  const opportunities = opportunitiesData?.rows ?? [];
+  const { exporting, exportTable } = useExportSearchPerformance({
+    projectId,
+    tab,
+    dimension,
+    filterInput,
+    connected,
+    stale,
+    opportunities,
+    opportunitiesReady:
+      !opportunitiesQuery.isPending && Boolean(opportunitiesData),
+    showPosition,
+    isGenerativeAi,
+  });
+
+  const handlePositionRange = (next: OpportunityPositionRange) => {
+    const resolved = resolveOpportunityPositionRange(next);
+    const isDefault = isDefaultOpportunityPositionRange(resolved);
+    onSearchChange({
+      page: undefined,
+      minPos: isDefault ? undefined : resolved.minPosition,
+      maxPos: isDefault ? undefined : resolved.maxPosition,
+    });
+  };
+
+  const resetPositionRange = () =>
+    onSearchChange({
+      page: undefined,
+      minPos: undefined,
+      maxPos: undefined,
+    });
+
+  const clearFilters = () =>
+    onSearchChange({
+      page: undefined,
+      tab: hasQueries ? search.tab : undefined,
+      type: undefined,
+      scope: undefined,
+      pageText: undefined,
+      pageMatch: undefined,
+      queryText: undefined,
+      queryMatch: undefined,
+      country: undefined,
+      device: undefined,
+      brand: undefined,
+    });
+
+  const property = notConnected
+    ? null
+    : (connectionQuery.data?.property ?? null);
+  const propertyTitle = connectionQuery.data?.propertyDetail ?? property;
+
+  const preview = firstRows.length ? (
+    <ResultPreview
+      label={tab === "pages" ? "Page" : "Query"}
+      metric="Clicks"
+      rows={firstRows}
+      pending={reportQuery.isPending}
+    />
+  ) : null;
+  return (
+    <div className="o-area-search-performance sp-root">
+      <PageFrame
+        head={
+          <PageHead
+            title="Search Console"
+            description="See which searches bring people to your site and where your pages rank on Google."
+            actions={
+              property ? (
+                <PropertyLink
                   projectId={projectId}
-                  rows={report.strikingDistance}
+                  property={property}
+                  title={propertyTitle}
                 />
-              ) : tableQuery.isPending ? (
-                <div className="flex items-center gap-2 p-8 text-sm text-base-content/60">
-                  <Loader2 className="size-4 animate-spin" /> Loading…
-                </div>
-              ) : tableQuery.isError ? (
-                <div className="p-4">
-                  <div className="alert alert-error">
-                    <span className="text-sm">
-                      {getStandardErrorMessage(tableQuery.error)}
-                    </span>
-                  </div>
-                </div>
-              ) : (
-                <>
-                  <div className="p-4">
-                    <DimensionTable
-                      rows={tableRows}
-                      keyLabel={tab === "queries" ? "Query" : "Page"}
-                    />
-                  </div>
-                  <TablePagination
-                    page={page}
-                    pageSize={pageSize}
-                    pageSizes={SEARCH_PERFORMANCE_PAGE_SIZES}
-                    totalCount={null}
-                    hasNextPage={hasNextPage}
-                    isLoading={tableQuery.isFetching}
-                    onPageChange={setPage}
-                    onPageSizeChange={setPageSize}
+              ) : null
+            }
+          />
+        }
+        band={
+          notConnected ? undefined : (
+            <ScopeBar
+              search={search}
+              report={connected}
+              fetching={reportQuery.isFetching && !reportQuery.isPending}
+              onSearchChange={onSearchChange}
+            />
+          )
+        }
+        dock={
+          tab === "striking" && opportunities.length > 0 ? (
+            <OpportunityDock
+              filters={filterInput}
+              range={connected?.range}
+              projectId={projectId}
+              opportunities={opportunities}
+              picked={picked}
+              onPickedChange={setPicked}
+            />
+          ) : null
+        }
+      >
+        {!notConnected && reportQuery.isError ? (
+          <ReportError
+            error={reportQuery.error}
+            retrying={reportQuery.isFetching}
+            onRetry={() => void reportQuery.refetch()}
+            inline={!!connected || firstRows.length > 0}
+          />
+        ) : null}
+        {notConnected ? (
+          <ConnectSearchConsole projectId={projectId} />
+        ) : reportQuery.isPending ? (
+          <LoadingPanels
+            tab={tab}
+            hasQueries={hasQueries}
+            showPosition={showPosition}
+            preview={preview}
+          />
+        ) : preview ? (
+          preview
+        ) : connected ? (
+          <>
+            {connected.totals.impressions === 0 &&
+            connected.prevTotals.impressions === 0 ? (
+              <NoData
+                period={formatPeriod(
+                  connected.range.startDate,
+                  connected.range.endDate,
+                )}
+                filtered={filtered}
+                isGenerativeAi={isGenerativeAi}
+                onClearFilters={clearFilters}
+                onShowAll={
+                  isGenerativeAi
+                    ? () =>
+                        onSearchChange({
+                          scope: undefined,
+                          tab: undefined,
+                          page: undefined,
+                        })
+                    : undefined
+                }
+                onWiden={
+                  search.range === "last_3_months"
+                    ? undefined
+                    : () =>
+                        onSearchChange({
+                          range: "last_3_months",
+                          through: undefined,
+                          page: undefined,
+                        })
+                }
+              />
+            ) : (
+              <>
+                <section
+                  className="o-panel o-thick o-cast sp-summary"
+                  aria-label="Performance"
+                  data-stale={stale ? "" : undefined}
+                >
+                  <Performance
+                    // A view without position drops that metric.
+                    key={showPosition ? "pos" : "no-pos"}
+                    totals={connected.totals}
+                    prevTotals={connected.prevTotals}
+                    trend={connected.trend}
+                    prevTrend={connected.prevTrend}
+                    showPosition={showPosition}
                   />
-                </>
-              )}
-            </div>
+                </section>
+                <WhatMoved
+                  projectId={projectId}
+                  filterInput={filterInput}
+                  hasQueries={hasQueries}
+                  showPosition={showPosition}
+                  comparedWith={formatPeriod(
+                    connected.range.prevStartDate,
+                    connected.range.prevEndDate,
+                  )}
+                  current={detail}
+                  onOpen={setDetail}
+                />
+                <Results
+                  stale={stale}
+                  hasQueries={hasQueries}
+                  showPosition={showPosition}
+                  tab={tab}
+                  onTab={(next) => {
+                    const valid = SEARCH_PERFORMANCE_TABS.find(
+                      (t) => t === next,
+                    );
+                    if (valid) onSearchChange({ tab: valid, page: undefined });
+                  }}
+                  page={page}
+                  pageSize={pageSize}
+                  onPage={(next) => onSearchChange({ page: next })}
+                  onPageSize={(size) =>
+                    onSearchChange({ page: undefined, size })
+                  }
+                  opportunitiesQuery={opportunitiesQuery}
+                  positionRange={positionRange}
+                  onPositionRange={handlePositionRange}
+                  onResetPositionRange={resetPositionRange}
+                  tableQuery={tableQuery}
+                  filtered={filtered}
+                  onClearFilters={clearFilters}
+                  selected={picked}
+                  onSelectedChange={setPicked}
+                  current={detail}
+                  onOpen={setDetail}
+                  onExport={(format) => void exportTable(format)}
+                  exporting={exporting}
+                />
+              </>
+            )}
           </>
-        )}
-      </div>
+        ) : null}
+      </PageFrame>
+      <DetailDrawer
+        projectId={projectId}
+        selection={detail}
+        filterInput={filterInput}
+        hasQueries={hasQueries}
+        showPosition={showPosition}
+        periodLabel={
+          filterInput.through
+            ? `7 days ending ${filterInput.through}`
+            : `Last ${RANGE_LABELS[search.range ?? "last_28_days"]}`
+        }
+        onClose={() => setDetail(null)}
+      />
     </div>
   );
 }

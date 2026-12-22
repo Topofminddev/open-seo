@@ -7,9 +7,13 @@ import {
   type KeywordFilterValues,
 } from "@/client/features/keywords/keywordResearchTypes";
 import type { SortDir, SortField } from "@/client/features/keywords/components";
+import { groupSharedVolumeRows } from "@/client/features/keywords/groupSharedVolumeRows";
+import { fromUsd, type Money } from "@/client/lib/money";
 
 export function applyKeywordFiltersAndSort(params: {
   rows: KeywordResearchRow[];
+  /** CPC filter bounds are in this currency. */
+  money: Money;
   filters: KeywordFilterValues;
   sortField: SortField;
   sortDir: SortDir;
@@ -35,7 +39,7 @@ export function applyKeywordFiltersAndSort(params: {
     }
 
     const vol = row.searchVolume ?? 0;
-    const cpc = row.cpc ?? 0;
+    const cpc = fromUsd(row.cpc ?? 0, params.money);
     const kd = row.keywordDifficulty ?? 0;
 
     if (params.filters.minVol && vol < Number(params.filters.minVol))
@@ -72,20 +76,37 @@ export function applyKeywordFiltersAndSort(params: {
 
 export function useKeywordFiltering(params: {
   rows: KeywordResearchRow[];
+  money: Money;
+  searchedKeyword: string;
+  groupKeywords: boolean;
   filters: KeywordFilterValues;
   sortField: SortField;
   sortDir: SortDir;
 }) {
-  const filteredRows = useMemo(
-    () =>
-      applyKeywordFiltersAndSort({
-        rows: params.rows,
-        filters: params.filters,
-        sortField: params.sortField,
-        sortDir: params.sortDir,
-      }),
-    [params.filters, params.rows, params.sortDir, params.sortField],
-  );
+  // Group after filtering so a variant that passes the filters on its own
+  // (say, a lower difficulty) is never hidden behind one that does not.
+  const filteredRows = useMemo(() => {
+    const rows = applyKeywordFiltersAndSort({
+      rows: params.rows,
+      money: params.money,
+      filters: params.filters,
+      sortField: params.sortField,
+      sortDir: params.sortDir,
+    });
+    return groupSharedVolumeRows(
+      rows,
+      params.searchedKeyword,
+      params.groupKeywords,
+    );
+  }, [
+    params.filters,
+    params.groupKeywords,
+    params.money,
+    params.rows,
+    params.searchedKeyword,
+    params.sortDir,
+    params.sortField,
+  ]);
 
   const activeFilterCount = useMemo(
     () =>

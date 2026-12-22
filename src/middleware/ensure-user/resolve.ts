@@ -1,7 +1,9 @@
 import { env } from "cloudflare:workers";
-import { getAuthMode, isHostedAuthMode } from "@/lib/auth-mode";
+import { getAuthMode, usesBetterAuth } from "@/lib/auth-mode";
 import { resolveCloudflareAccessContext } from "./cloudflareAccess";
 import { resolveLocalNoAuthContext } from "./delegated";
+import { resolveEveryAppContext } from "./everyApp";
+// oxlint-disable-next-line import/no-cycle -- existing cycle; untangle separately
 import { resolveHostedContext } from "./hosted";
 import type { EnsuredUserContext } from "./types";
 
@@ -15,8 +17,11 @@ export async function resolveUserContextFromHeaders(
   if (authMode === "local_noauth") {
     return resolveLocalNoAuthContext();
   }
-  if (isHostedAuthMode(authMode)) {
+  if (usesBetterAuth(authMode)) {
     return resolveHostedContext(headers);
+  }
+  if (authMode === "everyapp") {
+    return resolveEveryAppContext(headers);
   }
   return resolveCloudflareAccessContext(headers);
 }

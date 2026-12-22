@@ -1,49 +1,65 @@
 import * as React from "react";
+import { projectsQueryOptions } from "@/client/features/projects/projectQueries";
 import { Link, useLocation } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { Menu } from "lucide-react";
 import {
+  LegacyDockerBanner,
   MissingSeoSetupModal,
-  MobileSidebarDrawer,
   SeoApiStatusBanners,
 } from "@/client/layout/AppShellParts";
 import { GscReEngagementModal } from "@/client/features/gsc/GscReEngagementModal";
+import { WrappedPopup } from "@/client/features/wrapped/WrappedPopup";
+import { OpticFinish } from "@/client/features/optic/OpticFinish";
 import { Sidebar } from "@/client/components/Sidebar";
 import { BILLING_ROUTE } from "@/shared/billing";
 import { getSeoApiKeyStatus } from "@/serverFunctions/config";
-import { getProjects } from "@/serverFunctions/projects";
 import { getLastProjectId } from "@/client/lib/active-project";
+import { dataforseoHelpLinkOptions } from "@/client/navigation/items";
+import { SidebarSimpleIcon } from "@phosphor-icons/react";
+import { cn } from "cn";
+import { btnClass } from "@/client/components/optic";
+import {
+  SidebarInset,
+  SidebarProvider,
+  useSidebar,
+} from "@/client/components/ui/sidebar";
 
-const DATAFORSEO_HELP_PATH = "/help/dataforseo-api-key";
+import { NotificationBell } from "@/client/features/notifications/NotificationBell";
 
 export function AuthenticatedAppLayout({
   children,
   projectId,
+  ready,
   banner,
+  holdContent = false,
 }: {
   children: React.ReactNode;
   projectId?: string;
+  /** The session is confirmed. Until then the shell renders but loads nothing. */
+  ready: boolean;
   banner?: React.ReactNode;
+  /** Keep the page invisible while it loads, until a banner that would push
+   *  it down has landed. */
+  holdContent?: boolean;
 }) {
   const location = useLocation();
-  const [drawerOpen, setDrawerOpen] = React.useState(false);
-  const setupModalRef = React.useRef<HTMLDivElement | null>(null);
   const [showMissingSeoApiKeyModal, setShowMissingSeoApiKeyModal] =
     React.useState(false);
   // On non-project pages (e.g. /settings) there's no projectId in the URL, so
   // derive one for the nav/switcher: prefer the last-visited project, else the
   // most recent. The whole app tree is client-only (see root ClientOnly), so we
-  // can read localStorage synchronously during the first render — this lets the
-  // sidebar show the full project nav on the very first paint instead of briefly
-  // flashing only the always-visible Connect group while projects load.
+  // can read localStorage synchronously during render — this lets the sidebar
+  // show the full project nav on the very first paint instead of briefly
+  // flashing only the always-visible Connect group while projects load. It is
+  // read on every render, not once: the shell stays mounted across project
+  // pages, which update the remembered project as the user moves between them.
   const projectsQuery = useQuery({
-    queryKey: ["projects"],
-    queryFn: () => getProjects(),
-    enabled: !projectId,
+    ...projectsQueryOptions(),
+    enabled: ready && !projectId,
   });
-  const [rememberedProjectId] = React.useState<string | null>(() =>
-    getLastProjectId(),
-  );
+  const rememberedProjectId =
+    (location.pathname === "/agent" && location.search.project) ||
+    getLastProjectId();
   const fallbackProjects = projectsQuery.data ?? [];
   const fallbackProjectId =
     fallbackProjects.find((project) => project.id === rememberedProjectId)
@@ -56,11 +72,19 @@ export function AuthenticatedAppLayout({
   // builds links that self-correct via the route guard once data arrives.
   const sidebarProjectId =
     projectId ?? fallbackProjectId ?? rememberedProjectId;
-  const shouldCheckSeoApiKeyStatus = location.pathname !== BILLING_ROUTE;
+  // No project to show yet, but the list that may name one is still loading
+  // (a first visit to a page without a project in the URL).
+  const sidebarProjectPending =
+    sidebarProjectId === null && projectsQuery.isPending;
+  // The setup guide is where the modal and banners send the user, so it shows
+  // neither: a banner there would link to the page the user is already on.
+  const shouldCheckSeoApiKeyStatus =
+    location.pathname !== BILLING_ROUTE &&
+    location.pathname !== dataforseoHelpLinkOptions.to;
   const seoApiKeyStatusQuery = useQuery({
     queryKey: ["seoApiKeyStatus"],
     queryFn: () => getSeoApiKeyStatus(),
-    enabled: shouldCheckSeoApiKeyStatus,
+    enabled: ready && shouldCheckSeoApiKeyStatus,
   });
   const isSeoApiKeyConfigured = shouldCheckSeoApiKeyStatus
     ? (seoApiKeyStatusQuery.data?.configured ?? null)
@@ -89,100 +113,99 @@ export function AuthenticatedAppLayout({
     shouldCheckSeoApiKeyStatus,
   ]);
 
-  const shouldShowMissingSeoApiKeyModal =
-    showMissingSeoApiKeyModal && location.pathname !== DATAFORSEO_HELP_PATH;
+  // SEO Wrapped's one-time popup is about the project the app opened on, so
+  // moving to another project never brings it up mid-session.
+  const [openedProjectId, setOpenedProjectId] = React.useState(
+    projectId ?? null,
+  );
+  React.useEffect(() => {
+    if (projectId) setOpenedProjectId((current) => current ?? projectId);
+  }, [projectId]);
+  const [wrappedOpen, setWrappedOpen] = React.useState(false);
 
   const shouldShowSeoApiWarning =
     !seoApiKeyStatusError &&
     isSeoApiKeyConfigured === false &&
-    !shouldShowMissingSeoApiKeyModal;
-
-  React.useEffect(() => {
-    if (!shouldShowMissingSeoApiKeyModal) return;
-
-    setupModalRef.current?.focus();
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setShowMissingSeoApiKeyModal(false);
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [shouldShowMissingSeoApiKeyModal]);
+    !showMissingSeoApiKeyModal;
 
   return (
-    <div className="flex h-[100dvh] bg-base-200">
-      <div className="hidden shrink-0 md:block">
-        <Sidebar projectId={sidebarProjectId} />
-      </div>
-
-      <div className="flex min-w-0 flex-1 flex-col">
-        <MobileTopBar
-          drawerOpen={drawerOpen}
-          onOpenDrawer={() => setDrawerOpen(true)}
+    <SidebarProvider className="h-[100dvh] min-h-0 overflow-hidden">
+      <Sidebar
+        projectId={sidebarProjectId}
+        projectPending={sidebarProjectPending}
+        ready={ready}
+      />
+      {/* The Optic glass finish covers the whole app: the ground and the
+          tokens on <html>. */}
+      <OpticFinish />
+      <SidebarInset className="o-canvas min-h-0 overflow-hidden">
+        <MobileTopBar ready={ready} />
+        <SeoApiStatusBanners
+          shouldShowSeoApiWarning={shouldShowSeoApiWarning}
+          seoApiKeyStatusError={seoApiKeyStatusError}
         />
-
-        {/* PostHog-style cutout: the main content sits on a raised panel with a
-            thin strip of the sidebar background above it and a hairline border. */}
-        <div className="flex min-h-0 flex-1 flex-col md:pt-2">
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-base-100 md:rounded-tl-lg md:border-l md:border-t md:border-base-300">
-            <SeoApiStatusBanners
-              shouldShowSeoApiWarning={shouldShowSeoApiWarning}
-              seoApiKeyStatusError={seoApiKeyStatusError}
-            />
-
-            {banner}
-
-            <div className="min-h-0 flex-1 overflow-auto">{children}</div>
-          </div>
+        <LegacyDockerBanner />
+        {banner}
+        <div
+          className={cn(
+            "min-h-0 flex-1 overflow-auto",
+            holdContent && "invisible",
+          )}
+          aria-busy={holdContent || undefined}
+        >
+          {children}
         </div>
-      </div>
+      </SidebarInset>
 
-      <MobileSidebarDrawer
-        open={drawerOpen}
-        projectId={sidebarProjectId}
-        onClose={() => setDrawerOpen(false)}
-      />
+      {showMissingSeoApiKeyModal ? (
+        <MissingSeoSetupModal
+          onClose={() => setShowMissingSeoApiKeyModal(false)}
+        />
+      ) : null}
 
-      <MissingSeoSetupModal
-        ref={setupModalRef}
-        isOpen={shouldShowMissingSeoApiKeyModal}
-        onClose={() => setShowMissingSeoApiKeyModal(false)}
-      />
+      {ready && openedProjectId && projectId === openedProjectId ? (
+        <WrappedPopup
+          projectId={openedProjectId}
+          suppressed={
+            showMissingSeoApiKeyModal ||
+            location.pathname === `/p/${openedProjectId}/wrapped`
+          }
+          onOpenChange={setWrappedOpen}
+        />
+      ) : null}
 
-      <GscReEngagementModal
-        projectId={sidebarProjectId}
-        suppressed={shouldShowMissingSeoApiKeyModal}
-      />
-    </div>
+      {ready ? (
+        <GscReEngagementModal
+          projectId={sidebarProjectId}
+          suppressed={showMissingSeoApiKeyModal || wrappedOpen}
+        />
+      ) : null}
+    </SidebarProvider>
   );
 }
 
-function MobileTopBar({
-  drawerOpen,
-  onOpenDrawer,
-}: {
-  drawerOpen: boolean;
-  onOpenDrawer: () => void;
-}) {
+function MobileTopBar({ ready }: { ready: boolean }) {
+  const { toggleSidebar, isMobile } = useSidebar();
   return (
-    <div className="flex shrink-0 items-center gap-1 border-b border-base-300 bg-base-100 px-2 py-1.5 md:hidden">
+    // The installed iOS app draws under the status bar (viewport-fit=cover with
+    // a translucent status bar), so the bar pads itself below it.
+    <div className="flex shrink-0 items-center gap-1 border-b border-border bg-card px-2 pt-[calc(env(safe-area-inset-top)+--spacing(1.5))] pb-1.5 md:hidden">
       <button
         type="button"
-        className="btn btn-square btn-ghost btn-sm"
         aria-label="Toggle sidebar"
-        aria-expanded={drawerOpen}
-        onClick={onOpenDrawer}
+        className={cn(btnClass("quiet", "sm"), "o-icon-btn")}
+        onClick={toggleSidebar}
       >
-        <Menu className="h-5 w-5" />
+        <SidebarSimpleIcon aria-hidden />
       </button>
-      <Link to="/" className="ml-1 font-semibold text-base-content">
+      <Link to="/" className="ml-1 font-semibold text-foreground">
         OpenSEO
       </Link>
+      {ready && isMobile && (
+        <div className="ml-auto">
+          <NotificationBell mobile />
+        </div>
+      )}
     </div>
   );
 }
